@@ -1,5 +1,5 @@
 import { spawn } from 'child_process';
-import jpegExtract from 'jpeg-extract';
+import jpegExtract from './jpegExtract';
 import crypto from 'crypto';
 import dns from 'dns';
 import { promisify } from 'util';
