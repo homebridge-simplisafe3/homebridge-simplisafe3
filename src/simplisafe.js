@@ -29,6 +29,7 @@ export const SENSOR_TYPES = {
     'FREEZE_SENSOR': 10,
     'SIREN': 11,
     'SIREN_2': 13,
+    'SMOKE_CO_SENSOR': 14,
     'DOORLOCK': 16,
     'DOORLOCK_2': 253
 };
