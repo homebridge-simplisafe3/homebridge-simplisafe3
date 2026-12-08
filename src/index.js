@@ -5,6 +5,7 @@ import EntrySensor from './accessories/entrySensor';
 import MotionSensor from './accessories/motionSensor';
 import SmokeDetector from './accessories/smokeDetector';
 import CODetector from './accessories/coDetector';
+import SmokeCODetector from './accessories/smokeCoDetector';
 import WaterSensor from './accessories/waterSensor';
 import FreezeSensor from './accessories/freezeSensor';
 import DoorLock from './accessories/doorLock';
@@ -245,6 +246,20 @@ class SS3Platform {
                     if (!accessory) {
                         sensorName = sensorName || `Smoke Detector ${sensor.serial}`;
                         const sensorAccessory = new SmokeDetector(
+                            sensorName,
+                            sensor.serial,
+                            this.log,
+                            this.debug,
+                            this.simplisafe,
+                            this.api
+                        );
+
+                        this.devices.push(sensorAccessory);
+                    }
+                } else if (sensor.type == SENSOR_TYPES.SMOKE_CO_SENSOR) {
+                    if (!accessory) {
+                        sensorName = sensorName || `Smoke and CO Detector ${sensor.serial}`;
+                        const sensorAccessory = new SmokeCODetector(
                             sensorName,
                             sensor.serial,
                             this.log,
