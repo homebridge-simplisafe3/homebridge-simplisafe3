@@ -26,11 +26,10 @@
     "ws": "^8.5.0"
   },
   "devDependencies": {
-    "@babel/cli": "^7.17.6",
-    "@babel/core": "^7.17.8",
-    "@babel/node": "^7.16.8",
-    "@babel/preset-env": "^7.16.11",
-    "@babel/preset-typescript": "^7.29.7",
+    "@babel/cli": "^8.1.5",
+    "@babel/core": "^8.1.5",
+    "@babel/preset-env": "^8.1.5",
+    "@babel/preset-typescript": "^8.1.5",
     "@eslint/js": "^9.39.5",
     "@types/node": "^22.20.7",
     "eslint": "^9.39.5",
@@ -76,7 +75,6 @@
   "scripts": {
     "build": "rm -rf dist && babel src -d dist --extensions .js,.ts && cp -r package.json config.schema.json homebridge-ui bin images README.md dist/",
     "deploy": "npm publish dist/",
-    "start": "nodemon --exec babel-node src/index.js",
     "test": "npm run build && npm run test:unit",
     "test:unit": "node --test test/*.test.cjs",
     "lint": "eslint src",

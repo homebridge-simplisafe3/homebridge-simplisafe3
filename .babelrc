@@ -5,14 +5,10 @@
             {
                 "targets": {
                     "node": "22"
-                }
+                },
+                "modules": "commonjs"
             }
         ],
-        [
-            "@babel/preset-typescript",
-            {
-                "allowDeclareFields": true
-            }
-        ]
+        "@babel/preset-typescript"
     ]
 }
