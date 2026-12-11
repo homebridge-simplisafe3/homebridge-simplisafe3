@@ -299,7 +299,7 @@ class SS3Platform {
 
                         this.devices.push(sensorAccessory);
                     }
-                } else if (sensor.type == SENSOR_TYPES.MOTION_SENSOR) {
+                } else if (sensor.type == SENSOR_TYPES.MOTION_SENSOR || sensor.type == SENSOR_TYPES.MOTION_SENSOR_2) {
                     sensorName = sensorName || `Motion Sensor ${sensor.serial}`;
                     // Check if secret alerts are enabled
                     if (sensor.setting.off == 0 || sensor.setting.home == 0 || sensor.setting.away == 0) {
