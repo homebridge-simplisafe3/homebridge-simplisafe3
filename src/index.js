@@ -196,9 +196,10 @@ class SS3Platform {
                     sensor.type == SENSOR_TYPES.SIREN ||
                     sensor.type == SENSOR_TYPES.SIREN_2 ||
                     sensor.type == SENSOR_TYPES.DOORLOCK ||
-                    sensor.type == SENSOR_TYPES.DOORLOCK_2) {
+                    sensor.type == SENSOR_TYPES.DOORLOCK_2 ||
+                    sensor.type == SENSOR_TYPES.CAMERA) {
                     // Ignore as no data is provided by SimpliSafe
-                    // Door locks are configured below
+                    // Door locks and cameras are configured below
                     continue;
                 }
 
