@@ -1,19 +1,27 @@
 name: Publish to NPM
 
 on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-beta*'
   release:
     types: [published]
-    
-env:
-  GITHUB_RELEASE: ${{ github.event.release.tag_name }}
 
-permissions:
-  id-token: write
-  contents: read
+concurrency:
+  group: publish-${{ github.ref_name }}
+
+env:
+  GITHUB_RELEASE: ${{ github.ref_name }}
+  RELEASE_IS_BETA: ${{ contains(github.ref_name, 'beta') }}
 
 jobs:
   build-publish-npm:
+    if: github.event_name == 'release' || !github.event.deleted
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -27,8 +35,37 @@ jobs:
       - run: npm version --allow-same-version --no-git-tag-version "$GITHUB_RELEASE"
       - run: npm ci
       - run: npm run build
-      - if: "!contains(github.event.release.tag_name, 'beta')"
-        run: npm publish dist/
-      - if: "contains(github.event.release.tag_name, 'beta')"
-        run: npm publish dist/ --tag beta
+      - name: Publish package to npm
+        shell: bash
+        run: |
+          package_name=$(node -p "require('./package.json').name")
+          version=$(node -p "require('./package.json').version")
+          versions=$(npm view "$package_name" versions --json --prefer-online)
+          if jq -e --arg version "$version" 'index($version) != null' <<< "$versions" >/dev/null; then
+            echo "$package_name@$version is already published"
+          elif [[ "$RELEASE_IS_BETA" == true ]]; then
+            npm publish dist/ --tag beta
+          else
+            npm publish dist/
+          fi
+
+  publish-github-release:
+    if: github.event_name == 'push'
+    needs: build-publish-npm
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if draft=$(gh release view "$GITHUB_RELEASE" --json isDraft --jq .isDraft); then
+            if [[ "$draft" == true ]]; then
+              gh release edit "$GITHUB_RELEASE" --draft=false --prerelease="$RELEASE_IS_BETA"
+            fi
+          else
+            gh release create "$GITHUB_RELEASE" --verify-tag --generate-notes --prerelease="$RELEASE_IS_BETA"
+          fi
 
