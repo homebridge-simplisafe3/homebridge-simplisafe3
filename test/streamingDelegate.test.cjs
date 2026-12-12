@@ -1,28 +1,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
+const hap = require('@homebridge/hap-nodejs');
 
 const StreamingDelegate = require('../dist/lib/streamingDelegate').default;
-
-function createApiStub() {
-    class CameraController {
-        constructor(config) {
-            this.delegate = config.delegate;
-            this.streamingOptions = config.streamingOptions;
-        }
-    }
-
-    return {
-        hap: {
-            SRTPCryptoSuites: { AES_CM_128_HMAC_SHA1_80: 'suite' },
-            H264Profile: { BASELINE: 'baseline', MAIN: 'main', HIGH: 'high' },
-            H264Level: { LEVEL3_1: '3.1', LEVEL3_2: '3.2', LEVEL4_0: '4.0' },
-            AudioStreamingCodecType: { AAC_ELD: 'AAC_ELD' },
-            AudioStreamingSamplerate: { KHZ_16: 16 },
-            CameraController,
-            uuid: { unparse: (value) => `uuid:${value}` },
-        },
-    };
-}
 
 function createCameraStub(overrides = {}) {
     return {
@@ -32,7 +13,7 @@ function createCameraStub(overrides = {}) {
             fn.error = () => {};
             return fn;
         })(),
-        api: createApiStub(),
+        api: { hap },
         cameraOptions: null,
         cameraDetails: {
             uuid: 'camera-uuid',
@@ -98,11 +79,12 @@ test('stopLiveKitStream is a no-op for an unknown session', () => {
 
 test('prepareStream records pending session details for audio and video', () => {
     const delegate = new StreamingDelegate(createCameraStub());
+    const sessionID = randomUUID();
     let callbackArgs;
 
     delegate.prepareStream({
         targetAddress: '192.168.1.5',
-        sessionID: 'session-1',
+        sessionID,
         video: {
             port: 5010,
             srtp_key: Buffer.from('1234567890123456'),
@@ -117,9 +99,10 @@ test('prepareStream records pending session details for audio and video', () => 
         callbackArgs = args;
     });
 
-    const [, response] = callbackArgs;
-    const session = delegate.pendingSessions['uuid:session-1'];
+    const [error, response] = callbackArgs;
+    const session = delegate.pendingSessions[sessionID];
 
+    assert.equal(error, undefined);
     assert.equal(response.video.port, 5010);
     assert.equal(response.audio.port, 5011);
     assert.equal(typeof response.video.ssrc, 'number');
@@ -129,6 +112,20 @@ test('prepareStream records pending session details for audio and video', () => 
     assert.equal(session.audio_port, 5011);
     assert.equal(session.video_srtp.length, 30);
     assert.equal(session.audio_srtp.length, 30);
+});
+
+test('handleStreamRequest stops a legacy stream using the HAP session ID', async (t) => {
+    const delegate = new StreamingDelegate(createCameraStub());
+    const sessionID = randomUUID();
+    const kill = t.mock.fn();
+    const callback = t.mock.fn();
+    delegate.ongoingSessions[sessionID] = { kill };
+
+    await delegate.handleStreamRequest({ type: 'stop', sessionID }, callback);
+
+    assert.deepEqual(kill.mock.calls.map(call => call.arguments), [['SIGKILL']]);
+    assert.deepEqual(callback.mock.calls.map(call => call.arguments), [[]]);
+    assert.equal(delegate.ongoingSessions[sessionID], undefined);
 });
 
 test('handleUnsupportedCameraSnapshotRequest returns the static unsupported image', () => {
@@ -303,13 +300,14 @@ test('livekit snapshot falls back to the cache when the event snapshot fails', a
     assert.equal(args[1], cached);
 });
 
-test('livekit audio splits multi-frame Opus packets and drops duplicates', async () => {
+test('livekit audio splits multi-frame Opus packets and drops duplicates', async (t) => {
     const delegate = new StreamingDelegate(createCameraStub({ getStreamProvider: () => 'livekit' }));
+    const sessionID = randomUUID();
     const sent = [];
     delegate.createSrtpSession = () => ({});
     delegate.forwardRtp = (rtp) => sent.push({ seq: rtp.header.sequenceNumber, ts: rtp.header.timestamp, padding: rtp.header.padding, payload: Buffer.from(rtp.payload) });
 
-    const source = { close: () => {} };
+    const source = { close: t.mock.fn() };
     const sessionInfo = {
         address: '192.168.1.5',
         video_port: 5010,
@@ -317,7 +315,12 @@ test('livekit audio splits multi-frame Opus packets and drops duplicates', async
         liveKitSource: source,
         liveKitReady: Promise.resolve(),
     };
-    delegate.startLiveKitStream({ sessionID: 'x', audio: { codec: 'OPUS' } }, 'uuid:x', sessionInfo, () => {});
+    delegate.pendingSessions[sessionID] = sessionInfo;
+    const startCallback = t.mock.fn();
+    await delegate.handleStreamRequest({ type: 'start', sessionID, audio: { codec: 'OPUS' } }, startCallback);
+    assert.deepEqual(startCallback.mock.calls.map(call => call.arguments), [[]]);
+    assert.equal(delegate.pendingSessions[sessionID], undefined);
+    assert.equal(delegate.liveKitSessions[sessionID]?.source, source);
     await sessionInfo.liveKitReady;
     await new Promise(setImmediate);
 
@@ -325,7 +328,11 @@ test('livekit audio splits multi-frame Opus packets and drops duplicates', async
     const packet = { header: { sequenceNumber: 500, timestamp: 4294966336, padding: true }, payload: Buffer.from([0x4b, 0x83, 1, 1, 0xa1, 0xb1, 0xc1]) };
     source.onAudioRtp(packet);
     source.onAudioRtp(packet);
-    delegate.stopLiveKitStream('uuid:x');
+    const stopCallback = t.mock.fn();
+    await delegate.handleStreamRequest({ type: 'stop', sessionID }, stopCallback);
+    assert.deepEqual(stopCallback.mock.calls.map(call => call.arguments), [[]]);
+    assert.equal(source.close.mock.callCount(), 1);
+    assert.equal(delegate.liveKitSessions[sessionID], undefined);
 
     assert.deepEqual(sent, [
         { seq: 0, ts: 4294966336, padding: false, payload: Buffer.from([0x48, 0xa1]) },
