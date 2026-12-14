@@ -1,8 +1,14 @@
+import type { AxiosError } from 'axios';
+import type { API, CharacteristicGetCallback, PlatformAccessory, Service } from 'homebridge';
 import SimpliSafe3Accessory from './ss3Accessory';
+import type SimpliSafe3 from '../simplisafe';
+import type { Logger, Sensor } from '../simplisafe';
 
 class SS3WaterSensor extends SimpliSafe3Accessory {
+    declare reachable: boolean;
+    declare service?: Service;
 
-    constructor(name, id, log, debug, simplisafe, api) {
+    constructor(name: string, id: string, log: Logger, debug: boolean, simplisafe: SimpliSafe3, api: API) {
         super(name, id, log, debug, simplisafe, api);
         this.reachable = true;
         this.services.push(this.api.hap.Service.LeakSensor);
@@ -10,15 +16,15 @@ class SS3WaterSensor extends SimpliSafe3Accessory {
         this.startListening();
     }
 
-    setAccessory(accessory) {
+    setAccessory(accessory: PlatformAccessory): void {
         super.setAccessory(accessory);
 
-        this.accessory.getService(this.api.hap.Service.AccessoryInformation)
+        this.accessory.getService(this.api.hap.Service.AccessoryInformation)!
             .setCharacteristic(this.api.hap.Characteristic.Manufacturer, 'SimpliSafe')
             .setCharacteristic(this.api.hap.Characteristic.Model, 'Water Sensor')
             .setCharacteristic(this.api.hap.Characteristic.SerialNumber, this.id);
 
-        this.service = this.accessory.getService(this.api.hap.Service.LeakSensor);
+        this.service = this.accessory.getService(this.api.hap.Service.LeakSensor)!;
         this.service.getCharacteristic(this.api.hap.Characteristic.LeakDetected)
             .on('get', async callback => this.getState(callback));
 
@@ -28,10 +34,10 @@ class SS3WaterSensor extends SimpliSafe3Accessory {
         this.refreshState();
     }
 
-    async updateReachability() {
+    async updateReachability(): Promise<boolean | undefined> {
         try {
-            let sensors = await this.simplisafe.getSensors();
-            let sensor = sensors.find(sen => sen.serial === this.id);
+            const sensors = await this.simplisafe.getSensors();
+            const sensor = sensors.find(sen => sen.serial === this.id);
             if (!sensor) {
                 this.reachable = false;
             } else {
@@ -49,40 +55,41 @@ class SS3WaterSensor extends SimpliSafe3Accessory {
         }
     }
 
-    async getSensorInformation() {
+    async getSensorInformation(): Promise<Sensor> {
         try {
-            let sensors = await this.simplisafe.getSensors(true);
-            let sensor = sensors.find(sen => sen.serial === this.id);
+            const sensors = await this.simplisafe.getSensors(true);
+            const sensor = sensors.find(sen => sen.serial === this.id);
 
             if (!sensor) {
                 throw new Error('Could not find sensor');
             }
 
             return sensor;
-        } catch (err) {
+        } catch (e) {
+            const err = e as AxiosError;
             throw new Error('An error occurred while getting sensor:', err.toJSON ? err.toJSON() : err);
         }
     }
 
-    async getState(callback, forceRefresh = false) {
+    async getState(callback: CharacteristicGetCallback, forceRefresh = false): Promise<void> {
         if (this.simplisafe.isBlocked && Date.now() < this.simplisafe.nextAttempt) {
             return callback(new Error('Request blocked (rate limited)'));
         }
 
         if (!forceRefresh) {
-            let characteristic = this.service.getCharacteristic(this.api.hap.Characteristic.LeakDetected);
+            const characteristic = this.service!.getCharacteristic(this.api.hap.Characteristic.LeakDetected);
             return callback(null, characteristic.value);
         }
 
         try {
-            let sensor = await this.getSensorInformation();
+            const sensor = await this.getSensorInformation();
 
             if (!sensor.status) {
                 throw new Error('Sensor response not understood');
             }
 
-            let leak = sensor.status.triggered;
-            let homekitState = leak ? this.api.hap.Characteristic.LeakDetected.LEAK_DETECTED : this.api.hap.Characteristic.LeakDetected.LEAK_NOT_DETECTED;
+            const leak = sensor.status.triggered;
+            const homekitState = leak ? this.api.hap.Characteristic.LeakDetected.LEAK_DETECTED : this.api.hap.Characteristic.LeakDetected.LEAK_NOT_DETECTED;
             callback(null, homekitState);
 
         } catch (err) {
@@ -90,13 +97,13 @@ class SS3WaterSensor extends SimpliSafe3Accessory {
         }
     }
 
-    async getBatteryStatus(callback) {
+    async getBatteryStatus(callback: CharacteristicGetCallback): Promise<void> {
         // No need to ping API for this and HomeKit is not very patient when waiting for it
-        let characteristic = this.service.getCharacteristic(this.api.hap.Characteristic.StatusLowBattery);
+        const characteristic = this.service!.getCharacteristic(this.api.hap.Characteristic.StatusLowBattery);
         return callback(null, characteristic.value);
     }
 
-    startListening() {
+    startListening(): void {
         this.simplisafe.subscribeToSensor(this.id, sensor => {
             if (this.service) {
                 if (sensor.status) {
@@ -118,22 +125,22 @@ class SS3WaterSensor extends SimpliSafe3Accessory {
         });
     }
 
-    async refreshState() {
+    async refreshState(): Promise<void> {
         if (this.debug) this.log('Refreshing sensor state');
         try {
-            let sensor = await this.getSensorInformation();
+            const sensor = await this.getSensorInformation();
             if (!sensor.status || !sensor.flags) {
                 throw new Error('Sensor response not understood');
             }
 
-            let leak = sensor.status.triggered;
-            let homekitSensorState = leak ? this.api.hap.Characteristic.LeakDetected.LEAK_DETECTED : this.api.hap.Characteristic.LeakDetected.LEAK_NOT_DETECTED;
+            const leak = sensor.status.triggered;
+            const homekitSensorState = leak ? this.api.hap.Characteristic.LeakDetected.LEAK_DETECTED : this.api.hap.Characteristic.LeakDetected.LEAK_NOT_DETECTED;
 
-            let batteryLow = sensor.flags.lowBattery;
-            let homekitBatteryState = batteryLow ? this.api.hap.Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW : this.api.hap.Characteristic.StatusLowBattery.BATTERY_LEVEL_NORMAL;
+            const batteryLow = sensor.flags.lowBattery;
+            const homekitBatteryState = batteryLow ? this.api.hap.Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW : this.api.hap.Characteristic.StatusLowBattery.BATTERY_LEVEL_NORMAL;
 
-            this.service.updateCharacteristic(this.api.hap.Characteristic.LeakDetected, homekitSensorState);
-            this.service.updateCharacteristic(this.api.hap.Characteristic.StatusLowBattery, homekitBatteryState);
+            this.service!.updateCharacteristic(this.api.hap.Characteristic.LeakDetected, homekitSensorState);
+            this.service!.updateCharacteristic(this.api.hap.Characteristic.StatusLowBattery, homekitBatteryState);
 
             if (this.debug) this.log(`Updated current leak, battery state for ${this.name}: ${leak}, ${batteryLow}`);
 

@@ -1,25 +1,31 @@
+import type { AxiosError } from 'axios';
+import type { API, CharacteristicGetCallback, PlatformAccessory, Service } from 'homebridge';
 import SimpliSafe3Accessory from './ss3Accessory';
+import type SimpliSafe3 from '../simplisafe';
+import type { Logger, Sensor } from '../simplisafe';
 
-class SS3SmokeDetector extends SimpliSafe3Accessory {
+class SS3CODetector extends SimpliSafe3Accessory {
+    declare reachable: boolean;
+    declare service?: Service;
 
-    constructor(name, id, log, debug, simplisafe, api) {
+    constructor(name: string, id: string, log: Logger, debug: boolean, simplisafe: SimpliSafe3, api: API) {
         super(name, id, log, debug, simplisafe, api);
         this.reachable = true;
-        this.services.push(this.api.hap.Service.SmokeSensor);
+        this.services.push(this.api.hap.Service.CarbonMonoxideSensor);
 
         this.startListening();
     }
 
-    setAccessory(accessory) {
+    setAccessory(accessory: PlatformAccessory): void {
         super.setAccessory(accessory);
 
-        this.accessory.getService(this.api.hap.Service.AccessoryInformation)
+        this.accessory.getService(this.api.hap.Service.AccessoryInformation)!
             .setCharacteristic(this.api.hap.Characteristic.Manufacturer, 'SimpliSafe')
-            .setCharacteristic(this.api.hap.Characteristic.Model, 'Smoke Detector')
+            .setCharacteristic(this.api.hap.Characteristic.Model, 'Carbon Monoxide Detector')
             .setCharacteristic(this.api.hap.Characteristic.SerialNumber, this.id);
 
-        this.service = this.accessory.getService(this.api.hap.Service.SmokeSensor);
-        this.service.getCharacteristic(this.api.hap.Characteristic.SmokeDetected)
+        this.service = this.accessory.getService(this.api.hap.Service.CarbonMonoxideSensor)!;
+        this.service.getCharacteristic(this.api.hap.Characteristic.CarbonMonoxideDetected)
             .on('get', async callback => this.getState(callback, 'triggered'));
 
         this.service.getCharacteristic(this.api.hap.Characteristic.StatusTampered)
@@ -34,10 +40,10 @@ class SS3SmokeDetector extends SimpliSafe3Accessory {
         this.refreshState();
     }
 
-    async updateReachability() {
+    async updateReachability(): Promise<boolean | undefined> {
         try {
-            let sensors = await this.simplisafe.getSensors();
-            let sensor = sensors.find(sen => sen.serial === this.id);
+            const sensors = await this.simplisafe.getSensors();
+            const sensor = sensors.find(sen => sen.serial === this.id);
             if (!sensor) {
                 this.reachable = false;
             } else {
@@ -55,22 +61,23 @@ class SS3SmokeDetector extends SimpliSafe3Accessory {
         }
     }
 
-    async getSensorInformation() {
+    async getSensorInformation(): Promise<Sensor> {
         try {
-            let sensors = await this.simplisafe.getSensors(true);
-            let sensor = sensors.find(sen => sen.serial === this.id);
+            const sensors = await this.simplisafe.getSensors(true);
+            const sensor = sensors.find(sen => sen.serial === this.id);
 
             if (!sensor) {
                 throw new Error('Could not find sensor');
             }
 
             return sensor;
-        } catch (err) {
+        } catch (e) {
+            const err = e as AxiosError;
             throw new Error('An error occurred while getting sensor:', err.toJSON ? err.toJSON() : err);
         }
     }
 
-    async getState(callback, parameter = 'triggered', forceRefresh = false) {
+    async getState(callback: CharacteristicGetCallback, parameter = 'triggered', forceRefresh = false): Promise<void> {
         if (this.simplisafe.isBlocked && Date.now() < this.simplisafe.nextAttempt) {
             return callback(new Error('Request blocked (rate limited)'));
         }
@@ -79,11 +86,11 @@ class SS3SmokeDetector extends SimpliSafe3Accessory {
             let characteristic = null;
 
             if (parameter == 'triggered') {
-                characteristic = this.service.getCharacteristic(this.api.hap.Characteristic.SmokeDetected);
+                characteristic = this.service!.getCharacteristic(this.api.hap.Characteristic.CarbonMonoxideDetected);
             } else if (parameter == 'tamper') {
-                characteristic = this.service.getCharacteristic(this.api.hap.Characteristic.StatusTampered);
+                characteristic = this.service!.getCharacteristic(this.api.hap.Characteristic.StatusTampered);
             } else if (parameter == 'malfunction') {
-                characteristic = this.service.getCharacteristic(this.api.hap.Characteristic.StatusFault);
+                characteristic = this.service!.getCharacteristic(this.api.hap.Characteristic.StatusFault);
             } else {
                 throw new Error('Requested data type not understood');
             }
@@ -92,7 +99,7 @@ class SS3SmokeDetector extends SimpliSafe3Accessory {
         }
 
         try {
-            let sensor = await this.getSensorInformation();
+            const sensor = await this.getSensorInformation();
 
             if (!sensor.status) {
                 throw new Error('Sensor response not understood');
@@ -101,7 +108,7 @@ class SS3SmokeDetector extends SimpliSafe3Accessory {
             let homekitState = null;
 
             if (parameter == 'triggered') {
-                homekitState = sensor.status.triggered ? this.api.hap.Characteristic.SmokeDetected.SMOKE_DETECTED : this.api.hap.Characteristic.SmokeDetected.SMOKE_NOT_DETECTED;
+                homekitState = sensor.status.triggered ? this.api.hap.Characteristic.CarbonMonoxideDetected.CO_LEVELS_ABNORMAL : this.api.hap.Characteristic.CarbonMonoxideDetected.CO_LEVELS_NORMAL;
             } else if (parameter == 'tamper') {
                 homekitState = sensor.status.tamper ? this.api.hap.Characteristic.StatusTampered.TAMPERED : this.api.hap.Characteristic.StatusTampered.NOT_TAMPERED;
             } else if (parameter == 'malfunction') {
@@ -117,20 +124,20 @@ class SS3SmokeDetector extends SimpliSafe3Accessory {
         }
     }
 
-    async getBatteryStatus(callback) {
+    async getBatteryStatus(callback: CharacteristicGetCallback): Promise<void> {
         // No need to ping API for this and HomeKit is not very patient when waiting for it
-        let characteristic = this.service.getCharacteristic(this.api.hap.Characteristic.StatusLowBattery);
+        const characteristic = this.service!.getCharacteristic(this.api.hap.Characteristic.StatusLowBattery);
         return callback(null, characteristic.value);
     }
 
-    startListening() {
+    startListening(): void {
         this.simplisafe.subscribeToSensor(this.id, sensor => {
             if (this.service) {
                 if (sensor.status) {
                     if (sensor.status.triggered) {
-                        this.service.updateCharacteristic(this.api.hap.Characteristic.SmokeDetected, this.api.hap.Characteristic.SmokeDetected.SMOKE_DETECTED);
+                        this.service.updateCharacteristic(this.api.hap.Characteristic.CarbonMonoxideDetected, this.api.hap.Characteristic.CarbonMonoxideDetected.CO_LEVELS_ABNORMAL);
                     } else {
-                        this.service.updateCharacteristic(this.api.hap.Characteristic.SmokeDetected, this.api.hap.Characteristic.SmokeDetected.SMOKE_NOT_DETECTED);
+                        this.service.updateCharacteristic(this.api.hap.Characteristic.CarbonMonoxideDetected, this.api.hap.Characteristic.CarbonMonoxideDetected.CO_LEVELS_NORMAL);
                     }
 
                     if (sensor.status.tamper) {
@@ -157,25 +164,25 @@ class SS3SmokeDetector extends SimpliSafe3Accessory {
         });
     }
 
-    async refreshState() {
+    async refreshState(): Promise<void> {
         if (this.debug) this.log('Refreshing sensor state');
         try {
-            let sensor = await this.getSensorInformation();
+            const sensor = await this.getSensorInformation();
             if (!sensor.status || !sensor.flags) {
                 throw new Error('Sensor response not understood');
             }
 
-            let homekitTriggeredState = sensor.status.triggered ? this.api.hap.Characteristic.SmokeDetected.SMOKE_DETECTED : this.api.hap.Characteristic.SmokeDetected.SMOKE_NOT_DETECTED;
-            let homekitTamperState = sensor.status.tamper ? this.api.hap.Characteristic.StatusTampered.TAMPERED : this.api.hap.Characteristic.StatusTampered.NOT_TAMPERED;
-            let homekitFaultState = sensor.status.malfunction ? this.api.hap.Characteristic.StatusFault.GENERAL_FAULT : this.api.hap.Characteristic.StatusFault.NO_FAULT;
+            const homekitTriggeredState = sensor.status.triggered ? this.api.hap.Characteristic.CarbonMonoxideDetected.CO_LEVELS_ABNORMAL : this.api.hap.Characteristic.CarbonMonoxideDetected.CO_LEVELS_NORMAL;
+            const homekitTamperState = sensor.status.tamper ? this.api.hap.Characteristic.StatusTampered.TAMPERED : this.api.hap.Characteristic.StatusTampered.NOT_TAMPERED;
+            const homekitFaultState = sensor.status.malfunction ? this.api.hap.Characteristic.StatusFault.GENERAL_FAULT : this.api.hap.Characteristic.StatusFault.NO_FAULT;
 
-            let batteryLow = sensor.flags.lowBattery;
-            let homekitBatteryState = batteryLow ? this.api.hap.Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW : this.api.hap.Characteristic.StatusLowBattery.BATTERY_LEVEL_NORMAL;
+            const batteryLow = sensor.flags.lowBattery;
+            const homekitBatteryState = batteryLow ? this.api.hap.Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW : this.api.hap.Characteristic.StatusLowBattery.BATTERY_LEVEL_NORMAL;
 
-            this.service.updateCharacteristic(this.api.hap.Characteristic.SmokeDetected, homekitTriggeredState);
-            this.service.updateCharacteristic(this.api.hap.Characteristic.StatusTampered, homekitTamperState);
-            this.service.updateCharacteristic(this.api.hap.Characteristic.StatusFault, homekitFaultState);
-            this.service.updateCharacteristic(this.api.hap.Characteristic.StatusLowBattery, homekitBatteryState);
+            this.service!.updateCharacteristic(this.api.hap.Characteristic.CarbonMonoxideDetected, homekitTriggeredState);
+            this.service!.updateCharacteristic(this.api.hap.Characteristic.StatusTampered, homekitTamperState);
+            this.service!.updateCharacteristic(this.api.hap.Characteristic.StatusFault, homekitFaultState);
+            this.service!.updateCharacteristic(this.api.hap.Characteristic.StatusLowBattery, homekitBatteryState);
 
             if (this.debug) this.log(`Updated current triggered, tamper, fault, battery state for ${this.name}: ${sensor.status.triggered}, ${sensor.status.tamper}, ${sensor.status.malfunction}, ${batteryLow}`);
 
@@ -187,4 +194,4 @@ class SS3SmokeDetector extends SimpliSafe3Accessory {
 
 }
 
-export default SS3SmokeDetector;
+export default SS3CODetector;
