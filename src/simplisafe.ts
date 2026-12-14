@@ -61,6 +61,20 @@ export const EVENT_TYPES = {
 
 export interface Sensor {
     serial: string;
+    flags?: {
+        offline?: boolean;
+        lowBattery?: boolean;
+        [key: string]: unknown;
+    };
+    status?: {
+        triggered?: boolean;
+        smokeTriggered?: boolean;
+        coTriggered?: boolean;
+        tamper?: boolean;
+        malfunction?: boolean;
+        temperature?: number; // fahrenheit
+        [key: string]: unknown;
+    };
     [key: string]: unknown;
 }
 
@@ -102,6 +116,7 @@ export interface SSEventData {
     sid: number | string;
     eventType?: string;
     eventCid?: number;
+    sensorSerial?: string;
     [key: string]: unknown;
 }
 
@@ -112,7 +127,7 @@ interface SocketMessage {
 }
 
 type LogFn = (...args: unknown[]) => void;
-type Logger = LogFn & { error: LogFn; warn: LogFn; debug: LogFn };
+export type Logger = LogFn & { error: LogFn; warn: LogFn; debug: LogFn };
 
 interface Subscriber<T> {
     id: string;
