@@ -1,8 +1,10 @@
 import axios from 'axios';
+import type { AxiosError, AxiosRequestConfig } from 'axios';
 import axiosRetry from 'axios-retry';
 import WebSocket from 'ws';
 import EventEmitter from 'events';
 import { AUTH_EVENTS } from './lib/authManager';
+import type { SimpliSafe3AuthenticationManager } from './lib/authManager';
 
 export const VALID_ALARM_STATES = [
     'off',
@@ -57,9 +59,70 @@ export const EVENT_TYPES = {
     USER_INITIATED_TEST: 'USER_INITIATED_TEST',
 };
 
+export interface Sensor {
+    serial: string;
+    [key: string]: unknown;
+}
+
+export interface Camera {
+    uuid: string;
+    [key: string]: unknown;
+}
+
+export interface AlarmSystem {
+    serial: string;
+    cameras?: Camera[];
+    [key: string]: unknown;
+}
+
+export interface Subscription {
+    sid: number;
+    sStatus: number;
+    activated: number;
+    location: {
+        account: string;
+        system?: AlarmSystem;
+        [key: string]: unknown;
+    };
+    [key: string]: unknown;
+}
+
+export interface Lock {
+    serial: string;
+    [key: string]: unknown;
+}
+
+export interface LiveKitDetails {
+    liveKitURL: string;
+    userToken: string;
+    [key: string]: unknown;
+}
+
+export interface SSEventData {
+    sid: number | string;
+    eventType?: string;
+    eventCid?: number;
+    [key: string]: unknown;
+}
+
+interface SocketMessage {
+    source?: string;
+    type?: string;
+    data: SSEventData;
+}
+
+type LogFn = (...args: unknown[]) => void;
+type Logger = LogFn & { error: LogFn; warn: LogFn; debug: LogFn };
+
+interface Subscriber<T> {
+    id: string;
+    callback: (item: T) => void;
+}
+
 export class RateLimitError extends Error {
-    constructor(...params) {
-        super(...params);
+    // SimpliSafe passes response bodies here, which Error stringifies
+    constructor(...params: unknown[]) {
+        super(...(params as [string?]));
         // Maintains proper stack trace for where our error was thrown (only available on V8)
         if (Error.captureStackTrace) {
             Error.captureStackTrace(this, RateLimitError);
@@ -95,54 +158,56 @@ const appHubApi = axios.create({
 
 class SimpliSafe3 extends EventEmitter {
 
-    authManager;
-    userId;
-    subId;
-    accountNumber;
-    socket;
-    lastSubscriptionRequests = {};
-    lastSensorRequest;
-    lastLockRequest;
-    alarmRefreshIntervalID;
-    alarmSubscriptions = [];
-    sensorRefreshIntervalID;
-    sensorRefreshTime;
-    refreshLockoutTimeoutID;
+    declare log: Logger;
+    declare debug: boolean | undefined;
+    authManager: SimpliSafe3AuthenticationManager;
+    userId?: number;
+    subId?: number;
+    accountNumber?: string;
+    socket?: WebSocket | null;
+    lastSubscriptionRequests: Record<number, { subscription: Subscription } | null> = {};
+    lastSensorRequest?: { sensors: Sensor[] } | null;
+    lastLockRequest?: Lock[] | null;
+    alarmRefreshIntervalID?: ReturnType<typeof setInterval>;
+    alarmSubscriptions: Subscriber<AlarmSystem>[] = [];
+    sensorRefreshIntervalID?: ReturnType<typeof setInterval>;
+    sensorRefreshTime: number;
+    refreshLockoutTimeoutID?: ReturnType<typeof setTimeout>;
     refreshLockoutEnabled = false;
-    sensorSubscriptions = [];
-    errorSupperessionTimeoutID;
-    nSuppressedErrors;
-    storagePath;
+    sensorSubscriptions: Subscriber<Sensor>[] = [];
+    errorSupperessionTimeoutID?: ReturnType<typeof setTimeout>;
+    nSuppressedErrors?: number;
+    storagePath: string;
     nSocketConnectFailures = 0;
-    socketHeartbeatIntervalID;
-    socketIsAlive;
-    isAwaitingSocketReconnect;
-    isBlocked;
+    socketHeartbeatIntervalID?: ReturnType<typeof setInterval>;
+    socketIsAlive?: boolean;
+    isAwaitingSocketReconnect?: boolean;
+    isBlocked!: boolean;
     nextBlockInterval = rateLimitInitialInterval;
     nextAttempt = 0;
 
-    constructor(sensorRefreshTime = 15000, authManager, storagePath, log, debug) {
+    constructor(sensorRefreshTime = 15000, authManager: SimpliSafe3AuthenticationManager, storagePath: string, log?: Logger, debug?: boolean) {
         super();
         this.sensorRefreshTime = sensorRefreshTime;
-        this.log = log || console.log;
+        this.log = log || (console.log as Logger);
         this.debug = debug;
         this.storagePath = storagePath;
         this.authManager = authManager;
         this.authManager.on(AUTH_EVENTS.REFRESH_CREDENTIALS_FAILURE, () => {
             if (this.socket) this.handleSocketConnectionFailure();
         });
-        
+
         axiosRetry(ssApi, { retries: 2 });
 
         this.resetRateLimitHandler();
     }
 
-    resetRateLimitHandler() {
+    resetRateLimitHandler(): void {
         this.isBlocked = false;
         this.nextBlockInterval = rateLimitInitialInterval;
     }
 
-    setRateLimitHandler() {
+    setRateLimitHandler(): void {
         this.isBlocked = true;
         this.nextAttempt = Date.now() + this.nextBlockInterval;
         if (this.nextBlockInterval < rateLimitMaxInterval) {
@@ -150,9 +215,10 @@ class SimpliSafe3 extends EventEmitter {
         }
     }
 
-    async request(params) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    async request<T = any>(params: AxiosRequestConfig): Promise<T> {
         if (this.isBlocked && Date.now() < this.nextAttempt) {
-            let err = new RateLimitError('Blocking request: rate limited');
+            const err = new RateLimitError('Blocking request: rate limited');
             throw err;
         }
 
@@ -160,10 +226,11 @@ class SimpliSafe3 extends EventEmitter {
             try {
                 await this.authManager.refreshCredentials();
                 if (this.debug) this.log('Credentials refreshed successfully after failed request');
-            } catch (credentialsErr) {
+            } catch (err) {
+                const credentialsErr = err as AxiosError;
                 if (this.debug) this.log.error('Recovery credentials refresh failed with error:', credentialsErr.toJSON ? credentialsErr.toJSON() : credentialsErr);
                 if (credentialsErr.isAxiosError) {
-                    throw new Error(`${credentialsErr.response.status}: ${credentialsErr.response.statusText}`);
+                    throw new Error(`${credentialsErr.response!.status}: ${credentialsErr.response!.statusText}`);
                 } else {
                     throw credentialsErr;
                 }
@@ -180,15 +247,16 @@ class SimpliSafe3 extends EventEmitter {
             });
             this.resetRateLimitHandler();
             return response.data;
-        } catch (err) {
+        } catch (e) {
+            const err = e as AxiosError;
             if (!err.response) {
-                let rateLimitError = new RateLimitError(err);
+                const rateLimitError = new RateLimitError(err);
                 this.log.error('SSAPI request failed, request blocked (rate limit or auth failure?).');
                 this.setRateLimitHandler();
                 throw rateLimitError;
             }
 
-            let statusCode = err.response.status;
+            const statusCode = err.response.status;
             if (statusCode == 403) {
                 this.log.error('SSAPI request failed, request blocked (rate limit or auth failure?).');
                 if (this.debug) this.log.error('SSAPI request received a response error with code 403:', err.response.statusText);
@@ -200,12 +268,12 @@ class SimpliSafe3 extends EventEmitter {
         }
     }
 
-    async getUserId() {
+    async getUserId(): Promise<number> {
         if (this.userId) {
             return this.userId;
         }
 
-        let data = await this.request({
+        const data = await this.request<{ userId: number }>({
             method: 'GET',
             url: '/api/authCheck'
         });
@@ -213,9 +281,9 @@ class SimpliSafe3 extends EventEmitter {
         return this.userId;
     }
 
-    async getSubscriptions() {
-        let userId = await this.getUserId();
-        let data = await this.request({
+    async getSubscriptions(): Promise<Subscription[]> {
+        const userId = await this.getUserId();
+        const data = await this.request<{ subscriptions: Subscription[] }>({
             method: 'GET',
             url: `/users/${userId}/subscriptions?activeOnly=false`
         });
@@ -239,23 +307,23 @@ class SimpliSafe3 extends EventEmitter {
         return subscriptions;
     }
 
-    async getSubscription(forceRefresh = false) {
+    async getSubscription(forceRefresh = false): Promise<Subscription> {
         let subscriptionId = this.subId;
 
         if (!subscriptionId) {
-            let subs = await this.getSubscriptions();
+            const subs = await this.getSubscriptions();
             if (subs.length == 1) {
                 subscriptionId = subs[0].sid;
             } else if (subs.length == 0) {
                 throw new Error('No matching monitoring plans found. Check your account and ensure you have an active plan.');
             } else {
-                let accountNumbers = subs.map(s => s.location.account);
+                const accountNumbers = subs.map(s => s.location.account);
                 throw new Error(`Multiple accounts found. You must specify an account number in the plugin settings. See README https://github.com/homebridge-simplisafe3/homebridge-simplisafe3#subscriptionid-account-number for more info. The account numbers found were: ${accountNumbers.join(', ')}.`);
             }
         }
 
         if (forceRefresh || !this.lastSubscriptionRequests[subscriptionId]) {
-            this.lastSubscriptionRequests[subscriptionId] = await this.request({
+            this.lastSubscriptionRequests[subscriptionId] = await this.request<{ subscription: Subscription }>({
                 method: 'GET',
                 url: `/subscriptions/${subscriptionId}/`
             })
@@ -272,11 +340,11 @@ class SimpliSafe3 extends EventEmitter {
                 });
         }
 
-        let data = this.lastSubscriptionRequests[subscriptionId];
+        const data = this.lastSubscriptionRequests[subscriptionId]!;
         return data.subscription;
     }
 
-    setDefaultSubscription(accountNumber) {
+    setDefaultSubscription(accountNumber: string): void {
         if (!accountNumber) {
             throw new Error('Account Number not defined');
         }
@@ -284,18 +352,19 @@ class SimpliSafe3 extends EventEmitter {
         this.accountNumber = accountNumber;
     }
 
-    async getAlarmSystem(forceRefresh = false) {
-        let subscription = await this.getSubscription(forceRefresh);
+    async getAlarmSystem(forceRefresh = false): Promise<AlarmSystem> {
+        const subscription = await this.getSubscription(forceRefresh);
 
         if (subscription.location && subscription.location.system) {
             return subscription.location.system;
         } else {
-            throw new Error('Subscription format not understood:', subscription);
+            throw new Error('Subscription format not understood:', subscription as ErrorOptions);
         }
     }
 
-    async setAlarmState(newState) {
-        let state = newState.toLowerCase();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    async setAlarmState(newState: string): Promise<any> {
+        const state = newState.toLowerCase();
 
         if (VALID_ALARM_STATES.indexOf(state) == -1) {
             throw new Error('Invalid target state');
@@ -305,23 +374,23 @@ class SimpliSafe3 extends EventEmitter {
             await this.getSubscription();
         }
 
-        let data = await this.request({
+        const data = await this.request({
             method: 'POST',
             url: `/ss3/subscriptions/${this.subId}/state/${state}`
         });
 
         this.handleSensorRefreshLockout();
-        
+
         return data;
     }
 
-    async getSensors(forceUpdate = false, forceRefresh = false) {
+    async getSensors(forceUpdate = false, forceRefresh = false): Promise<Sensor[]> {
         if (!this.subId) {
             await this.getSubscription();
         }
 
         if (forceRefresh || !this.lastSensorRequest) {
-            this.lastSensorRequest = await this.request({
+            this.lastSensorRequest = await this.request<{ sensors: Sensor[] }>({
                 method: 'GET',
                 url: `/ss3/subscriptions/${this.subId}/sensors?forceUpdate=${forceUpdate ? 'true' : 'false'}`
             })
@@ -338,12 +407,12 @@ class SimpliSafe3 extends EventEmitter {
                 });
         }
 
-        let data = this.lastSensorRequest;
+        const data = this.lastSensorRequest!;
         return data.sensors;
     }
 
-    async getCameras(forceRefresh = false) {
-        let system = await this.getAlarmSystem(forceRefresh);
+    async getCameras(forceRefresh = false): Promise<Camera[]> {
+        const system = await this.getAlarmSystem(forceRefresh);
 
         if (system.cameras) {
             return system.cameras;
@@ -353,7 +422,7 @@ class SimpliSafe3 extends EventEmitter {
     }
 
     // Idle cameras stop publishing, so the SimpliSafe apps wake them before every stream
-    async wakeCameras() {
+    async wakeCameras(): Promise<void> {
         if (!this.subId) {
             await this.getSubscription();
         }
@@ -375,7 +444,7 @@ class SimpliSafe3 extends EventEmitter {
 
     // Returns LiveKit room details for cameras (internally 'MIST')
     // token is short lived so it must be fetched per stream, not cached
-    async getCameraLiveView(cameraUuid) {
+    async getCameraLiveView(cameraUuid: string): Promise<LiveKitDetails & { cameraStatus: unknown }> {
         if (this.isBlocked && Date.now() < this.nextAttempt) {
             throw new RateLimitError('Blocking request: rate limited');
         }
@@ -389,7 +458,7 @@ class SimpliSafe3 extends EventEmitter {
         }
 
         try {
-            const response = await appHubApi.request({
+            const response = await appHubApi.request<{ liveKitDetails?: LiveKitDetails; cameraStatus?: unknown }>({
                 method: 'GET',
                 url: `/v2/cameras/${cameraUuid}/${this.subId}/live-view`,
                 headers: {
@@ -404,7 +473,8 @@ class SimpliSafe3 extends EventEmitter {
             }
 
             return { ...details, cameraStatus: response.data.cameraStatus };
-        } catch (err) {
+        } catch (e) {
+            const err = e as AxiosError;
             if (err.response && err.response.status === 403) {
                 this.setRateLimitHandler();
                 throw new RateLimitError(err.response.data);
@@ -413,13 +483,13 @@ class SimpliSafe3 extends EventEmitter {
         }
     }
 
-    async getLocks(forceRefresh) {
+    async getLocks(forceRefresh?: boolean): Promise<Lock[]> {
         if (!this.subId) {
             await this.getSubscription();
         }
 
         if (forceRefresh || !this.lastLockRequest) {
-            this.lastLockRequest = await this.request({
+            this.lastLockRequest = await this.request<Lock[]>({
                 method: 'GET',
                 url: `/doorlock/${this.subId}`
             })
@@ -436,14 +506,15 @@ class SimpliSafe3 extends EventEmitter {
                 });
         }
 
-        let data = this.lastLockRequest;
+        const data = this.lastLockRequest!;
         this.refreshLockoutEnabled = data.length > 0;
         return data;
 
     }
 
-    async setLockState(lockId, newState) {
-        let state = newState.toLowerCase();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    async setLockState(lockId: string, newState: string): Promise<any> {
+        const state = newState.toLowerCase();
 
         if (VALD_LOCK_STATES.indexOf(state) == -1) {
             throw new Error('Invalid target state');
@@ -453,7 +524,7 @@ class SimpliSafe3 extends EventEmitter {
             await this.getSubscription();
         }
 
-        let data = await this.request({
+        const data = await this.request({
             method: 'POST',
             url: `/doorlock/${this.subId}/${lockId}/state`,
             data: {
@@ -464,7 +535,7 @@ class SimpliSafe3 extends EventEmitter {
         return data;
     }
 
-    async startListening() {
+    async startListening(): Promise<void> {
         if (this.socket) return;
 
         if (!this.authManager.isAuthenticated()) {
@@ -473,14 +544,14 @@ class SimpliSafe3 extends EventEmitter {
             return;
         }
 
-        let userId = await this.getUserId();
+        const userId = await this.getUserId();
         this.socket = new WebSocket(wsUrl, {
             handshakeTimeout: 5000
         });
 
         this.socket.on('open', () => {
             if (this.debug) this.log('SSAPI socket `open`');
-            this.socket.send(JSON.stringify({
+            this.socket!.send(JSON.stringify({
                 'datacontenttype': 'application/json',
                 'type': 'com.simplisafe.connection.identify',
                 'time': new Date().toISOString(),
@@ -519,10 +590,10 @@ class SimpliSafe3 extends EventEmitter {
             this.socketIsAlive = true;
         });
 
-        this.socket.on('message', (message) => {
-            message = JSON.parse(message);
+        this.socket.on('message', (raw) => {
+            const message: SocketMessage = JSON.parse(raw.toString());
 
-            if (this.debug && !['service', 'messagequeue'].includes(message.source)) this.log('SSAPI socket received message:', message);
+            if (this.debug && !['service', 'messagequeue'].includes(message.source!)) this.log('SSAPI socket received message:', message);
 
             if (message.source == 'service') {
                 switch (message.type) {
@@ -537,7 +608,7 @@ class SimpliSafe3 extends EventEmitter {
                     this.log('SimpliSafe real time events connected.');
                     this.nSocketConnectFailures = 0;
                     this.socketIsAlive = true;
-                    
+
                     // heartbeat
                     this.socketHeartbeatIntervalID = setInterval(() => {
                         if (!this.socketIsAlive) {
@@ -546,7 +617,7 @@ class SimpliSafe3 extends EventEmitter {
                             return;
                         } else {
                             this.socketIsAlive = false;
-                            this.socket.ping();
+                            this.socket!.ping();
                         }
                     }, socketHeartbeatInterval + (5000 * Math.random()));
                     break;
@@ -554,7 +625,7 @@ class SimpliSafe3 extends EventEmitter {
                     if (this.debug) this.log('Received unknown service message:', message);
                 }
             } else if (message.source == 'messagequeue') {
-                let data = message.data;
+                const data = message.data;
                 if (data.sid != this.subId) {
                     // Ignore event as it doesn't relate to this account
                     return;
@@ -669,7 +740,7 @@ class SimpliSafe3 extends EventEmitter {
         });
     }
 
-    handleSocketConnectionFailure() {
+    handleSocketConnectionFailure(): void {
         if (this.isAwaitingSocketReconnect || (this.socket && this.socket.readyState === WebSocket.CONNECTING)) return; // a reconnect attempt is pending / running
 
         if (this.socket) {
@@ -685,7 +756,7 @@ class SimpliSafe3 extends EventEmitter {
         clearTimeout(this.socketHeartbeatIntervalID);
         this.socketIsAlive = false;
 
-        let retryInterval = (2 ** this.nSocketConnectFailures) * socketRetryInterval;
+        const retryInterval = (2 ** this.nSocketConnectFailures) * socketRetryInterval;
         if (this.debug) this.log(`SSAPI socket connection lost. Next attempt will be in ${retryInterval/1000}s.`);
         setTimeout(async () => {
             this.isAwaitingSocketReconnect = false;
@@ -695,21 +766,21 @@ class SimpliSafe3 extends EventEmitter {
         this.isAwaitingSocketReconnect = true;
     }
 
-    subscribeToSensor(id, callback) {
+    subscribeToSensor(id: string, callback: (sensor: Sensor) => void): void {
         if (!this.sensorRefreshIntervalID) {
             this.sensorRefreshIntervalID = setInterval(async () => {
                 if (this.sensorSubscriptions.length == 0) {
                     return;
                 }
-        
+
                 if (this.refreshLockoutTimeoutID) {
                     if (this.debug) this.log('Sensor refresh lockout in effect, refresh blocked.');
                     return;
                 }
-        
+
                 try {
-                    let sensors = await this.getSensors(true);
-                    for (let sensor of sensors) {
+                    const sensors = await this.getSensors(true);
+                    for (const sensor of sensors) {
                         this.sensorSubscriptions
                             .filter(sub => sub.id === sensor.serial)
                             .map(sub => sub.callback(sensor));
@@ -717,7 +788,7 @@ class SimpliSafe3 extends EventEmitter {
                 } catch (err) {
                     if (!(err instanceof RateLimitError)) { // never log rate limit errors as they are handled elsewhere
                         if (this.debug) {
-                            if (err.statusCode == 409) {
+                            if ((err as { statusCode?: number }).statusCode == 409) {
                                 this.log.debug('Sensor refresh received SettingsInProgress error from the SimpliSafe API. Note this does not necessarily indicate a problem, just that the base station was busy.');
                             } else {
                                 this.log.error('Sensor refresh received an error from the SimpliSafe API:', err);
@@ -727,9 +798,9 @@ class SimpliSafe3 extends EventEmitter {
                         }
                     }
                 }
-        
+
             }, this.sensorRefreshTime);
-        
+
         }
 
         this.sensorSubscriptions.push({
@@ -738,14 +809,14 @@ class SimpliSafe3 extends EventEmitter {
         });
     }
 
-    unsubscribeFromSensor(id) {
+    unsubscribeFromSensor(id: string): void {
         this.sensorSubscriptions = this.sensorSubscriptions.filter(sub => sub.id !== id);
         if (this.sensorSubscriptions.length == 0) {
             clearInterval(this.sensorRefreshIntervalID);
         }
     }
 
-    subscribeToAlarmSystem(id, callback) {
+    subscribeToAlarmSystem(id: string, callback: (system: AlarmSystem) => void): void {
         if (!this.alarmRefreshIntervalID) {
             this.alarmRefreshIntervalID = setInterval(async () => {
                 if (this.refreshLockoutTimeoutID) {
@@ -754,14 +825,14 @@ class SimpliSafe3 extends EventEmitter {
                 }
 
                 try {
-                    let system = await this.getAlarmSystem(true);
+                    const system = await this.getAlarmSystem(true);
                     this.alarmSubscriptions
                         .filter(sub => sub.id === system.serial)
                         .map(sub => sub.callback(system));
                 } catch (err) {
                     if (!(err instanceof RateLimitError)) { // never log rate limit errors as they are handled elsewhere
                         if (this.debug) {
-                            if (err.statusCode == 409) {
+                            if ((err as { statusCode?: number }).statusCode == 409) {
                                 this.log.warn('Alarm system refresh received a SettingsInProgress error from the SimpliSafe API.');
                             } else {
                                 this.log.error('Alarm system refresh received an error from the SimpliSafe API:', err);
@@ -782,20 +853,20 @@ class SimpliSafe3 extends EventEmitter {
         });
     }
 
-    handleErrorSuppression() {
+    handleErrorSuppression(): void {
         if (!this.errorSupperessionTimeoutID) {
             this.nSuppressedErrors = 1;
             this.errorSupperessionTimeoutID = setTimeout(() => {
-                if (!this.debug && this.nSuppressedErrors > 0) this.log.warn(`${this.nSuppressedErrors} error${this.nSuppressedErrors > 1 ? 's were' : ' was'} received from the SimpliSafe API while refreshing sensors in the last ${errorSuppressionDuration / 60000} minutes. These can usually be ignored if everything is working. Otherwise, enable debug logging for the plugin and restart to see detailed output.`);
+                if (!this.debug && this.nSuppressedErrors! > 0) this.log.warn(`${this.nSuppressedErrors} error${this.nSuppressedErrors! > 1 ? 's were' : ' was'} received from the SimpliSafe API while refreshing sensors in the last ${errorSuppressionDuration / 60000} minutes. These can usually be ignored if everything is working. Otherwise, enable debug logging for the plugin and restart to see detailed output.`);
                 clearTimeout(this.errorSupperessionTimeoutID);
                 this.errorSupperessionTimeoutID = undefined;
             }, errorSuppressionDuration);
         } else {
-            this.nSuppressedErrors++;
+            this.nSuppressedErrors!++;
         }
     }
 
-    handleSensorRefreshLockout() {
+    handleSensorRefreshLockout(): void {
         if (!this.refreshLockoutEnabled) return;
         // avoid "smart lock not responding" error with refresh lockout, see issue #134
         clearTimeout(this.refreshLockoutTimeoutID);

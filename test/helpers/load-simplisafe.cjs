@@ -4,12 +4,14 @@ const simplisafeModulePath = path.join(__dirname, '..', '..', 'dist', 'simplisaf
 const authManagerModulePath = path.join(__dirname, '..', '..', 'dist', 'lib', 'authManager.js');
 const axiosModulePath = require.resolve('axios');
 const axiosRetryModulePath = require.resolve('axios-retry');
+const wsModulePath = require.resolve('ws');
 
-function loadSimplisafe({ requestImpl }) {
+function loadSimplisafe({ requestImpl, WebSocketImpl }) {
     delete require.cache[simplisafeModulePath];
     delete require.cache[authManagerModulePath];
     delete require.cache[axiosModulePath];
     delete require.cache[axiosRetryModulePath];
+    delete require.cache[wsModulePath];
 
     const axiosStub = {
         create: () => ({
@@ -32,6 +34,15 @@ function loadSimplisafe({ requestImpl }) {
         loaded: true,
         exports: Object.assign(axiosRetryStub, { default: axiosRetryStub }),
     };
+
+    if (WebSocketImpl) {
+        require.cache[wsModulePath] = {
+            id: wsModulePath,
+            filename: wsModulePath,
+            loaded: true,
+            exports: WebSocketImpl,
+        };
+    }
 
     return require(simplisafeModulePath);
 }
