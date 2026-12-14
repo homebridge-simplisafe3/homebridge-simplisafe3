@@ -1,5 +1,5 @@
 import { spawn } from 'child_process';
-import jpegExtract from 'jpeg-extract';
+import jpegExtract from './jpegExtract';
 import crypto from 'crypto';
 import dns from 'dns';
 import { promisify } from 'util';
@@ -200,7 +200,8 @@ class StreamingDelegate {
             address: request.targetAddress
         };
 
-        let sessionID = request.sessionID;
+        // HAP already decodes the session ID to a UUID string.
+        const { sessionID: sessionIdentifier } = request;
 
         if (request.video) {
             let ssrcSource = crypto.randomBytes(4);
@@ -247,8 +248,6 @@ class StreamingDelegate {
             type: 'v4'
         };
 
-        let sessionIdentifier = this.api.hap.uuid.unparse(sessionID);
-
         // Join now, the handshake takes several seconds which is too slow to run inside handleStreamRequest
         if (this.ss3Camera.getStreamProvider() === 'livekit') {
             sessionInfo.liveKitSource = new LiveKitSource(this.ss3Camera);
@@ -271,9 +270,9 @@ class StreamingDelegate {
 
     async handleStreamRequest(request, callback) {
         if (this.ss3Camera.debug) this.log('handleStreamRequest with request:', request);
+        const { sessionID: sessionIdentifier } = request;
 
         if (this.ss3Camera.getStreamProvider() === 'livekit' && request.type == 'start') {
-            let sessionIdentifier = this.api.hap.uuid.unparse(request.sessionID);
             let sessionInfo = this.pendingSessions[sessionIdentifier];
             delete this.pendingSessions[sessionIdentifier];
 
@@ -293,10 +292,7 @@ class StreamingDelegate {
             return;
         }
 
-        let sessionId = request.sessionID;
-        if (sessionId) {
-            let sessionIdentifier = this.api.hap.uuid.unparse(sessionId);
-
+        if (sessionIdentifier) {
             if (request.type == 'start') {
 
                 if (this.simplisafe.isBlocked && Date.now() < this.simplisafe.nextAttempt) {
@@ -507,7 +503,7 @@ class StreamingDelegate {
                                 if (!started) {
                                     callback(new Error(`Error: FFmpeg exited with code ${code}`));
                                 } else {
-                                    this.controller.forceStopStreamingSession(sessionId);
+                                    this.controller.forceStopStreamingSession(sessionIdentifier);
                                 }
                                 break;
                             }

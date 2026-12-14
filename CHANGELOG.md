@@ -1,8 +1,17 @@
 # Change Log
 All notable changes are documented here.
 
-## v1.11.4 (unreleased)
-- Fix: no audio on the Outdoor Camera and other LiveKit cameras that send multi-frame Opus packets (#526)
+## v2.0.0 (2026-12-09)
+**Breaking:** requires Node.js 22 or later (matching Homebridge 2.x).
+
+- Adds support for combined Smoke & CO detectors in #537
+- Replace the deprecated `jpeg-extract`/`request` dependency used for camera snapshots in #535
+- Update dependencies to resolve security advisories, including oclif, tar and Babel 8 in #534, #535, #538, #539
+- Convert the `login` CLI command to TypeScript in #529
+
+## v1.11.4 (2026-10-18)
+- Use event recording snapshots for LiveKit cameras in #527
+- Fix: no audio on the Outdoor Camera and other LiveKit cameras that send multi-frame Opus packets in #528
 
 ## v1.11.3 (2026-10-10)
 - Improve LiveKit camera wake and snapshot reliability in #525
