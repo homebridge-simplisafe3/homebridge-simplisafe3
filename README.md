@@ -115,6 +115,7 @@ Smart lock             | :white_check_mark: | Fully supports locking, unlocking
 Entry sensor           | :white_check_mark: | Status not provided as 'push' by SS so is polled based on `sensorRefresh`
 Smoke detector         | :white_check_mark: | Includes support for tamper & fault
 CO detector            | :white_check_mark: | Includes support for tamper & fault
+Combined Smoke & CO detector | :white_check_mark: | Includes support for smoke, CO, tamper & fault
 Water sensor           | :white_check_mark: |
 Freeze sensor          | :white_check_mark: | Supports temperature readings, not sensor trigger
 Motion sensor          | :white_check_mark: | Requires motion sensor set to "Secret Alert" or "Alarm" in SimpliSafe settings**
