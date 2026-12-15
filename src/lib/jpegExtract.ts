@@ -3,27 +3,36 @@ import https from 'https';
 const SOI = Buffer.from([0xFF, 0xD8]);
 const EOI = Buffer.from([0xFF, 0xD9]);
 
+interface JpegExtractOptions {
+    url: string;
+    headers?: Record<string, string>;
+    rejectUnauthorized?: boolean;
+    timeout?: number;
+}
+
+export interface StatusError extends Error {
+    statusCode?: number;
+    statusMessage?: string;
+}
+
 /**
  * Fetch an MJPEG stream and resolve with the first complete JPEG frame.
  * Replaces the `jpeg-extract` package, which depended on the deprecated `request`.
- *
- * @param {{url: string, headers?: object, rejectUnauthorized?: boolean, timeout?: number}} options
- * @returns {Promise<Buffer>}
  */
-export default function jpegExtract({ url, headers = {}, rejectUnauthorized = true, timeout = 30000 }) {
+export default function jpegExtract({ url, headers = {}, rejectUnauthorized = true, timeout = 30000 }: JpegExtractOptions): Promise<Buffer> {
     return new Promise((resolve, reject) => {
         let settled = false;
-        const finish = (err, img) => {
+        const finish = (err?: Error, img?: Buffer) => {
             if (settled) return;
             settled = true;
             req.destroy();
             if (err) reject(err);
-            else resolve(img);
+            else resolve(img!);
         };
 
         const req = https.get(url, { headers, rejectUnauthorized, timeout }, res => {
             if (res.statusCode !== 200) {
-                const err = new Error(`Unexpected status code ${res.statusCode}`);
+                const err: StatusError = new Error(`Unexpected status code ${res.statusCode}`);
                 err.statusCode = res.statusCode;
                 err.statusMessage = res.statusMessage;
                 res.resume();
@@ -31,7 +40,7 @@ export default function jpegExtract({ url, headers = {}, rejectUnauthorized = tr
                 return;
             }
 
-            let buffer = Buffer.alloc(0);
+            let buffer: Buffer = Buffer.alloc(0);
             let start = -1;
 
             res.on('data', chunk => {

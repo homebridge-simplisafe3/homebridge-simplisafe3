@@ -57,6 +57,8 @@ class SimpliSafe3AuthenticationManager extends EventEmitter {
     refreshInterval?: ReturnType<typeof setInterval>;
     log: Logger;
     debug: boolean;
+    declare username?: string;
+    declare password?: string;
 
     constructor(storagePath: string, log?: Logger, debug?: boolean) {
         super();

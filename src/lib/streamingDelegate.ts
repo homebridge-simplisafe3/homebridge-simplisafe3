@@ -13,6 +13,48 @@ import { SrtpSession, ProtectionProfileAes128CmHmacSha1_80 } from 'werift';
 import LiveKitSource from './liveKitSource';
 import KeyframeCollector from './h264';
 import { OpusRepacketizer } from './opus';
+import type { ChildProcess } from 'child_process';
+import type {
+    API,
+    CameraController,
+    CameraStreamingDelegate,
+    CameraStreamingOptions,
+    PrepareStreamCallback,
+    PrepareStreamRequest,
+    PrepareStreamResponse,
+    SnapshotRequest,
+    SnapshotRequestCallback,
+    StartStreamRequest,
+    StreamingRequest,
+    StreamRequestCallback
+} from 'homebridge';
+import type SS3Camera from '../accessories/camera';
+import type { CameraOptions } from '../accessories/camera';
+import type SimpliSafe3 from '../simplisafe';
+import type { Camera, Logger, SSEventData } from '../simplisafe';
+import type { StatusError } from './jpegExtract';
+import type { Rtp } from './opus';
+
+type FfmpegArg = (string | number)[];
+
+interface SessionInfo {
+    address: string;
+    video_port: number;
+    video_srtp: Buffer;
+    video_ssrc: number;
+    audio_port: number;
+    audio_srtp: Buffer;
+    audio_ssrc: number;
+    liveKitSource?: LiveKitSource;
+    liveKitReady?: Promise<void>;
+    prepareTimeoutID?: ReturnType<typeof setTimeout>;
+}
+
+interface LiveKitSession {
+    source: LiveKitSource;
+    socket: dgram.Socket;
+    stopped: boolean;
+}
 
 const dnsLookup = promisify(dns.lookup);
 
@@ -32,8 +74,26 @@ const privacyShutterImageInBytes = fs.readFileSync(privacyShutterImage);
 const unsupportedCameraImage = path.resolve(__dirname, '..', 'images', 'unsupportedcamera_snapshot.png');
 const unsupportedCameraImageInBytes = fs.readFileSync(unsupportedCameraImage);
 
-class StreamingDelegate {
-    constructor(ss3Camera) {
+class StreamingDelegate implements CameraStreamingDelegate {
+    declare ss3Camera: SS3Camera;
+    declare simplisafe: SimpliSafe3;
+    declare log: Logger;
+    declare api: API;
+    declare cameraOptions: CameraOptions | null;
+    declare cameraDetails: Camera;
+    declare pendingSessions: Record<string, SessionInfo>;
+    declare ongoingSessions: Record<string, ChildProcess>;
+    declare liveKitSessions: Record<string, LiveKitSession>;
+    declare cachedSnapshot: Buffer | null;
+    declare cachedSnapshotExpires: number;
+    declare snapshotBusy: boolean;
+    declare snapshotWarming: Promise<Buffer> | null;
+    declare snapshotRetryAfter: number;
+    declare eventSnapshot: Promise<Buffer | null> | null;
+    declare serverIpAddress?: string;
+    declare controller: CameraController;
+
+    constructor(ss3Camera: SS3Camera) {
         this.ss3Camera = ss3Camera;
         this.simplisafe = ss3Camera.simplisafe;
         this.log = ss3Camera.log;
@@ -51,9 +111,11 @@ class StreamingDelegate {
         this.snapshotRetryAfter = 0;
         this.eventSnapshot = null;
 
-        let fps = this.cameraDetails.cameraSettings.admin.fps;
-        let streamingOptions = {
-            supportedCryptoSuites: [this.api.hap.SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80],
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const hap: any = this.api.hap; // these are const enums in the types, not readable here
+        const fps = this.cameraDetails.cameraSettings.admin.fps;
+        const streamingOptions: CameraStreamingOptions = {
+            supportedCryptoSuites: [hap.SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80],
             video: {
                 resolutions: [
                     [320, 240, fps],
@@ -68,15 +130,15 @@ class StreamingDelegate {
                     [1920, 1080, fps]
                 ],
                 codec: {
-                    profiles: [this.api.hap.H264Profile.BASELINE, this.api.hap.H264Profile.MAIN, this.api.hap.H264Profile.HIGH],
-                    levels: [this.api.hap.H264Level.LEVEL3_1, this.api.hap.H264Level.LEVEL3_2, this.api.hap.H264Level.LEVEL4_0],
+                    profiles: [hap.H264Profile.BASELINE, hap.H264Profile.MAIN, hap.H264Profile.HIGH],
+                    levels: [hap.H264Level.LEVEL3_1, hap.H264Level.LEVEL3_2, hap.H264Level.LEVEL4_0],
                 }
             },
             audio: {
                 codecs: [
                     {
-                        type: this.api.hap.AudioStreamingCodecType.AAC_ELD,
-                        samplerate: this.api.hap.AudioStreamingSamplerate.KHZ_16
+                        type: hap.AudioStreamingCodecType.AAC_ELD,
+                        samplerate: hap.AudioStreamingSamplerate.KHZ_16
                     }
                 ]
             }
@@ -84,10 +146,10 @@ class StreamingDelegate {
 
         // LiveKit cameras publish Opus already, so ask HomeKit for it and forward the RTP
         if (this.ss3Camera.getStreamProvider() === 'livekit') {
-            streamingOptions.audio.codecs = [
+            streamingOptions.audio!.codecs = [
                 {
-                    type: this.api.hap.AudioStreamingCodecType.OPUS,
-                    samplerate: this.api.hap.AudioStreamingSamplerate.KHZ_24
+                    type: hap.AudioStreamingCodecType.OPUS,
+                    samplerate: hap.AudioStreamingSamplerate.KHZ_24
                 }
             ];
         }
@@ -97,8 +159,8 @@ class StreamingDelegate {
             streamingOptions.video.resolutions.push([640, 640, fps], [960, 960, fps], [1280, 1280, fps], [1536, 1536, fps]);
         }
 
-        let resolution = this.cameraDetails.cameraSettings.pictureQuality;
-        let maxSupportedHeight = +(resolution.split('p')[0]);
+        const resolution = this.cameraDetails.cameraSettings.pictureQuality;
+        const maxSupportedHeight = +(resolution.split('p')[0]);
         streamingOptions.video.resolutions = streamingOptions.video.resolutions.filter(r => r[1] <= maxSupportedHeight);
 
         const cameraController = new this.api.hap.CameraController({
@@ -110,13 +172,13 @@ class StreamingDelegate {
         this.controller = cameraController;
     }
 
-    async handleSnapshotRequest(request, callback) {
+    async handleSnapshotRequest(request: SnapshotRequest, callback: SnapshotRequestCallback): Promise<void> {
         if (this.simplisafe.isBlocked && Date.now() < this.simplisafe.nextAttempt) {
             callback(new Error('Camera snapshot request blocked (rate limited)'));
             return;
         }
 
-        let resolution = `${request.width}x${request.height}`;
+        const resolution = `${request.width}x${request.height}`;
         if (this.ss3Camera.debug) this.log(`Handling camera snapshot for '${this.cameraDetails.cameraSettings.cameraName}' at ${resolution}`);
 
         if (this.ss3Camera.getStreamProvider() === 'livekit') {
@@ -131,7 +193,7 @@ class StreamingDelegate {
 
         if (!this.ss3Camera.motionIsTriggered && this.ss3Camera.supportsPrivacyShutter()) {
             // Because if privacy shutter is closed we dont want snapshots triggering it to open
-            let alarmSystem = await this.simplisafe.getAlarmSystem();
+            const alarmSystem = await this.simplisafe.getAlarmSystem();
             switch (alarmSystem.alarmState) {
             case 'OFF':
                 if (this.cameraDetails.cameraSettings.shutterOff !== 'open') {
@@ -157,7 +219,7 @@ class StreamingDelegate {
         }
 
         try {
-            let newIpAddress = await dnsLookup('media.simplisafe.com');
+            const newIpAddress = await dnsLookup('media.simplisafe.com');
             this.serverIpAddress = newIpAddress.address;
         } catch (err) {
             if (!this.serverIpAddress) {
@@ -176,37 +238,37 @@ class StreamingDelegate {
         jpegExtract(url).then(img => {
             if (this.ss3Camera.debug) this.log(`Closed '${this.cameraDetails.cameraSettings.cameraName}' snapshot request with ${Math.round(img.length/1000)}kB image`);
             callback(undefined, img);
-        }).catch(err => {
+        }).catch((err: StatusError) => {
             this.log.error('An error occurred while making snapshot request:', err.statusCode ? err.statusCode : '', err.statusMessage ? err.statusMessage : '');
             if (this.ss3Camera.debug) this.log.error(err);
             callback(err);
         });
     }
 
-    handlePrivacyShutterClosedSnapshotRequest(callback) {
+    handlePrivacyShutterClosedSnapshotRequest(callback: SnapshotRequestCallback): void {
         if (this.ss3Camera.debug) this.log(`Camera snapshot request ignored, '${this.cameraDetails.cameraSettings.cameraName}' privacy shutter closed`);
         callback(undefined, privacyShutterImageInBytes);
     }
 
-    handleUnsupportedCameraSnapshotRequest(callback) {
+    handleUnsupportedCameraSnapshotRequest(callback: SnapshotRequestCallback): void {
         if (this.ss3Camera.debug) this.log(`Camera snapshot request ignored, '${this.cameraDetails.cameraSettings.cameraName}' is not supported`);
         callback(undefined, unsupportedCameraImageInBytes);
     }
 
-    prepareStream(request, callback) {
+    prepareStream(request: PrepareStreamRequest, callback: PrepareStreamCallback): void {
         if (this.ss3Camera.debug) this.log('Prepare stream with request:', request);
-        let response = {};
-        let sessionInfo = {
+        const response = {} as PrepareStreamResponse & { address: { address: string; type: string } };
+        const sessionInfo = {
             address: request.targetAddress
-        };
+        } as SessionInfo;
 
         // HAP already decodes the session ID to a UUID string.
         const { sessionID: sessionIdentifier } = request;
 
         if (request.video) {
-            let ssrcSource = crypto.randomBytes(4);
+            const ssrcSource = crypto.randomBytes(4);
             ssrcSource[0] = 0;
-            let ssrc = ssrcSource.readInt32BE(0, true);
+            const ssrc = ssrcSource.readInt32BE(0);
 
             response.video = {
                 port: request.video.port,
@@ -224,9 +286,9 @@ class StreamingDelegate {
         }
 
         if (request.audio) {
-            let ssrcSource = crypto.randomBytes(4);
+            const ssrcSource = crypto.randomBytes(4);
             ssrcSource[0] = 0;
-            let ssrc = ssrcSource.readInt32BE(0, true);
+            const ssrc = ssrcSource.readInt32BE(0);
 
             response.audio = {
                 port: request.audio.port,
@@ -258,7 +320,7 @@ class StreamingDelegate {
             sessionInfo.prepareTimeoutID = setTimeout(() => {
                 if (this.pendingSessions[sessionIdentifier] !== sessionInfo) return;
                 delete this.pendingSessions[sessionIdentifier];
-                sessionInfo.liveKitSource.close();
+                sessionInfo.liveKitSource!.close();
                 if (this.ss3Camera.debug) this.log(`Closed LiveKit session for '${this.ss3Camera.name}' that was prepared but never started`);
             }, prepareTimeout);
         }
@@ -268,12 +330,12 @@ class StreamingDelegate {
         callback(undefined, response);
     }
 
-    async handleStreamRequest(request, callback) {
+    async handleStreamRequest(request: StreamingRequest, callback: StreamRequestCallback): Promise<void> {
         if (this.ss3Camera.debug) this.log('handleStreamRequest with request:', request);
         const { sessionID: sessionIdentifier } = request;
 
         if (this.ss3Camera.getStreamProvider() === 'livekit' && request.type == 'start') {
-            let sessionInfo = this.pendingSessions[sessionIdentifier];
+            const sessionInfo = this.pendingSessions[sessionIdentifier];
             delete this.pendingSessions[sessionIdentifier];
 
             if (!sessionInfo) {
@@ -286,7 +348,7 @@ class StreamingDelegate {
         }
 
         if (this.ss3Camera.isUnsupported()) {
-            let err = new Error(`Camera ${this.ss3Camera.name} is unsupported`);
+            const err = new Error(`Camera ${this.ss3Camera.name} is unsupported`);
             this.log.error(err);
             callback(err);
             return;
@@ -297,20 +359,20 @@ class StreamingDelegate {
 
                 if (this.simplisafe.isBlocked && Date.now() < this.simplisafe.nextAttempt) {
                     delete this.pendingSessions[sessionIdentifier];
-                    let err = new Error('Camera stream request blocked (rate limited)');
+                    const err = new Error('Camera stream request blocked (rate limited)');
                     this.log.error(err);
                     callback(err);
                     return;
                 }
 
-                let sessionInfo = this.pendingSessions[sessionIdentifier];
+                const sessionInfo = this.pendingSessions[sessionIdentifier];
                 if (sessionInfo) {
                     let width = request.video.width ?? 1920;
                     let fps = this.cameraDetails.cameraSettings.admin.fps;
                     let videoBitrate = this.cameraDetails.cameraSettings.admin.bitRate;
-                    let audioBitrate = request.audio.max_bit_rate ?? 96;
-                    let audioSamplerate = request.audio.sample_rate ?? 16;
-                    let mtu = request.video.mtu ?? 1316;
+                    const audioBitrate = request.audio.max_bit_rate ?? 96;
+                    const audioSamplerate = request.audio.sample_rate ?? 16;
+                    const mtu = request.video.mtu ?? 1316;
 
                     if (request.video.fps < fps) {
                         fps = request.video.fps;
@@ -320,24 +382,24 @@ class StreamingDelegate {
                     }
 
                     try {
-                        let newIpAddress = await dnsLookup('media.simplisafe.com');
+                        const newIpAddress = await dnsLookup('media.simplisafe.com');
                         this.serverIpAddress = newIpAddress.address;
                     } catch (err) {
                         if (!this.serverIpAddress) {
                             delete this.pendingSessions[sessionIdentifier];
                             this.log.error('Camera stream request failed, could not resolve hostname for media.simplisafe.com', err);
-                            callback(err);
+                            callback(err as Error);
                             return;
                         }
                     }
 
-                    let sourceArgs = [
+                    let sourceArgs: FfmpegArg[] = [
                         ['-re'],
                         ['-headers', `Authorization: Bearer ${this.ss3Camera.authManager.accessToken}`],
                         ['-i', `https://${this.serverIpAddress}/v1/${this.ss3Camera.cameraDetails.uuid}/flv?x=${width}&audioEncoding=AAC`]
                     ];
 
-                    let videoArgs = [
+                    let videoArgs: FfmpegArg[] = [
                         ['-map', '0:0'],
                         ['-vcodec', 'libx264'],
                         ['-tune', 'zerolatency'],
@@ -357,7 +419,7 @@ class StreamingDelegate {
                         [`srtp://${sessionInfo.address}:${sessionInfo.video_port}?rtcpport=${sessionInfo.video_port}&localrtcpport=${sessionInfo.video_port}&pkt_size=${mtu}`]
                     ];
 
-                    let audioArgs = [
+                    let audioArgs: FfmpegArg[] = [
                         ['-map', '0:1'],
                         ['-acodec', 'libfdk_aac'],
                         ['-flags', '+global_header'],
@@ -377,36 +439,36 @@ class StreamingDelegate {
                     if (isDocker() && (!this.ss3Camera.cameraOptions || !this.ss3Camera.cameraOptions.ffmpegPath)) { // if docker and no custom binary specified
                         if (this.ss3Camera.debug) this.log('Detected running in docker container with bundled binary, limiting to 720px wide');
                         width = Math.min(width, 720);
-                        let vFilterArg = videoArgs.find(arg => arg[0] == '-vf');
+                        const vFilterArg = videoArgs.find(arg => arg[0] == '-vf')!;
                         vFilterArg[1] = `scale=${width}:-2`;
                     }
 
                     if (request.audio && request.audio.codec == 'OPUS') {
                         // Request is for OPUS codec, serve that
-                        let iArg = sourceArgs.find(arg => arg[0] == '-i');
-                        iArg[1] = iArg[1].replace('&audioEncoding=AAC', '');
-                        let aCodecArg = audioArgs.find(arg => arg[0] == '-acodec');
+                        const iArg = sourceArgs.find(arg => arg[0] == '-i')!;
+                        iArg[1] = (iArg[1] as string).replace('&audioEncoding=AAC', '');
+                        const aCodecArg = audioArgs.find(arg => arg[0] == '-acodec')!;
                         aCodecArg[1] = 'libopus';
-                        let profileArg = audioArgs.find(arg => arg[0] == '-profile:a');
+                        const profileArg = audioArgs.find(arg => arg[0] == '-profile:a')!;
                         audioArgs.splice(audioArgs.indexOf(profileArg), 1);
                     }
 
                     if (this.ss3Camera.cameraOptions) {
                         if (this.ss3Camera.cameraOptions.enableHwaccelRpi) {
-                            let iArg = sourceArgs.find(arg => arg[0] == '-i');
+                            const iArg = sourceArgs.find(arg => arg[0] == '-i')!;
                             sourceArgs.splice(sourceArgs.indexOf(iArg), 0, ['-vcodec', 'h264_mmal']);
-                            let vCodecArg = videoArgs.find(arg => arg[0] == '-vcodec');
+                            const vCodecArg = videoArgs.find(arg => arg[0] == '-vcodec')!;
                             vCodecArg[1] = 'h264_omx';
                             videoArgs = videoArgs.filter(arg => arg[0] !== '-tune');
                             videoArgs = videoArgs.filter(arg => arg[0] !== '-preset');
                         }
 
                         if (this.ss3Camera.cameraOptions.sourceOptions) {
-                            let options = (typeof this.ss3Camera.cameraOptions.sourceOptions === 'string') ? Object.fromEntries(this.ss3Camera.cameraOptions.sourceOptions.split('-').filter(x => x).map(arg => '-' + arg).map(a => a.split(' ').filter(x => x)))
+                            const options = (typeof this.ss3Camera.cameraOptions.sourceOptions === 'string') ? Object.fromEntries(this.ss3Camera.cameraOptions.sourceOptions.split('-').filter(x => x).map(arg => '-' + arg).map(a => a.split(' ').filter(x => x)))
                                 : this.ss3Camera.cameraOptions.sourceOptions; // support old config schema
-                            for (let key in options) {
-                                let value = options[key];
-                                let existingArg = sourceArgs.find(arg => arg[0] === key);
+                            for (const key in options) {
+                                const value = options[key];
+                                const existingArg = sourceArgs.find(arg => arg[0] === key);
                                 if (existingArg) {
                                     if (value === false) {
                                         sourceArgs = sourceArgs.filter(arg => arg[0] !== key);
@@ -420,11 +482,11 @@ class StreamingDelegate {
                         }
 
                         if (this.ss3Camera.cameraOptions.videoOptions) {
-                            let options = (typeof this.ss3Camera.cameraOptions.videoOptions === 'string') ? Object.fromEntries(this.ss3Camera.cameraOptions.videoOptions.split('-').filter(x => x).map(arg => '-' + arg).map(a => a.split(' ').filter(x => x)))
+                            const options = (typeof this.ss3Camera.cameraOptions.videoOptions === 'string') ? Object.fromEntries(this.ss3Camera.cameraOptions.videoOptions.split('-').filter(x => x).map(arg => '-' + arg).map(a => a.split(' ').filter(x => x)))
                                 : this.ss3Camera.cameraOptions.videoOptions; // support old config schema
-                            for (let key in options) {
-                                let value = options[key];
-                                let existingArg = videoArgs.find(arg => arg[0] === key);
+                            for (const key in options) {
+                                const value = options[key];
+                                const existingArg = videoArgs.find(arg => arg[0] === key);
                                 if (existingArg) {
                                     if (value === false) {
                                         videoArgs = videoArgs.filter(arg => arg[0] !== key);
@@ -438,11 +500,11 @@ class StreamingDelegate {
                         }
 
                         if (this.ss3Camera.cameraOptions.audioOptions) {
-                            let options = (typeof this.ss3Camera.cameraOptions.audioOptions === 'string') ? Object.fromEntries(this.ss3Camera.cameraOptions.audioOptions.split('-').filter(x => x).map(arg => '-' + arg).map(a => a.split(' ').filter(x => x)))
+                            const options = (typeof this.ss3Camera.cameraOptions.audioOptions === 'string') ? Object.fromEntries(this.ss3Camera.cameraOptions.audioOptions.split('-').filter(x => x).map(arg => '-' + arg).map(a => a.split(' ').filter(x => x)))
                                 : this.ss3Camera.cameraOptions.audioOptions; // support old config schema
-                            for (let key in options) {
-                                let value = options[key];
-                                let existingArg = audioArgs.find(arg => arg[0] === key);
+                            for (const key in options) {
+                                const value = options[key];
+                                const existingArg = audioArgs.find(arg => arg[0] === key);
                                 if (existingArg) {
                                     if (value === false) {
                                         audioArgs = audioArgs.filter(arg => arg[0] !== key);
@@ -456,16 +518,16 @@ class StreamingDelegate {
                         }
                     }
 
-                    let source = [].concat(...sourceArgs.map(arg => arg.map(a => typeof a == 'string' ? a.trim() : a)));
-                    let video = [].concat(...videoArgs.map(arg => arg.map(a => typeof a == 'string' ? a.trim() : a)));
-                    let audio = [].concat(...audioArgs.map(arg => arg.map(a => typeof a == 'string' ? a.trim() : a)));
+                    const source = ([] as FfmpegArg).concat(...sourceArgs.map(arg => arg.map(a => typeof a == 'string' ? a.trim() : a)));
+                    const video = ([] as FfmpegArg).concat(...videoArgs.map(arg => arg.map(a => typeof a == 'string' ? a.trim() : a)));
+                    const audio = ([] as FfmpegArg).concat(...audioArgs.map(arg => arg.map(a => typeof a == 'string' ? a.trim() : a)));
 
                     try {
-                        let cmd = spawn(this.ss3Camera.ffmpegPath, [
+                        const cmd = spawn(this.ss3Camera.ffmpegPath, [
                             ...source,
                             ...video,
                             ...audio
-                        ], {
+                        ] as string[], {
                             env: process.env
                         });
     
@@ -512,14 +574,14 @@ class StreamingDelegate {
                         this.ongoingSessions[sessionIdentifier] = cmd;
                     } catch (e) {
                         this.log.error(`Unable to spawn ffmpeg process at ${this.ss3Camera.ffmpegPath} with error:`, e);
-                        callback(e);
+                        callback(e as Error);
                     }
                 }
 
                 delete this.pendingSessions[sessionIdentifier];
 
             } else if (request.type == 'stop') {
-                let cmd = this.ongoingSessions[sessionIdentifier];
+                const cmd = this.ongoingSessions[sessionIdentifier];
                 try {
                     if (cmd) {
                         cmd.kill('SIGKILL');
@@ -539,7 +601,7 @@ class StreamingDelegate {
         }
     }
 
-    createSrtpSession(keyAndSalt) {
+    createSrtpSession(keyAndSalt: Buffer): SrtpSession {
         return new SrtpSession({
             profile: ProtectionProfileAes128CmHmacSha1_80,
             keys: {
@@ -552,8 +614,8 @@ class StreamingDelegate {
     }
 
     // Re-stamp RTP for HomeKit then encrypt with the keys it gave us in prepareStream
-    forwardRtp(rtp, srtp, socket, payloadType, ssrc, port, address) {
-        let header = rtp.header;
+    forwardRtp(rtp: Rtp, srtp: SrtpSession, socket: dgram.Socket, payloadType: number, ssrc: number, port: number, address: string): void {
+        const header = rtp.header;
         header.payloadType = payloadType;
         header.ssrc = ssrc;
         header.extension = false;
@@ -562,13 +624,13 @@ class StreamingDelegate {
         try {
             socket.send(srtp.encrypt(rtp.payload, header), port, address);
         } catch (e) {
-            if (this.ss3Camera.debug) this.log.error('Error forwarding RTP to HomeKit:', e.message);
+            if (this.ss3Camera.debug) this.log.error('Error forwarding RTP to HomeKit:', (e as Error).message);
         }
     }
 
-    jpegFromKeyframe(annexB) {
+    jpegFromKeyframe(annexB: Buffer | null): Promise<Buffer> {
         return new Promise((resolve, reject) => {
-            let cmd = spawn(this.ss3Camera.ffmpegPath, [
+            const cmd = spawn(this.ss3Camera.ffmpegPath, [
                 '-hide_banner', '-loglevel', 'error',
                 '-f', 'h264', '-i', 'pipe:0',
                 '-frames:v', '1',
@@ -576,7 +638,7 @@ class StreamingDelegate {
                 '-f', 'image2', '-vcodec', 'mjpeg', '-q:v', '5', 'pipe:1'
             ], { env: process.env });
 
-            let chunks = [];
+            const chunks: Buffer[] = [];
             let stderr = '';
             cmd.stdout.on('data', data => chunks.push(data));
             cmd.stderr.on('data', data => { stderr += data.toString(); });
@@ -590,12 +652,12 @@ class StreamingDelegate {
         });
     }
 
-    async handleLiveKitSnapshotRequest(callback) {
+    async handleLiveKitSnapshotRequest(callback: SnapshotRequestCallback): Promise<void> {
         // Motion is fetching the event's recording snapshot, usually ~2s so worth a short wait
         if (this.eventSnapshot) {
-            let fresh = await Promise.race([
+            const fresh = await Promise.race([
                 this.eventSnapshot,
-                new Promise(resolve => setTimeout(() => resolve(null), eventSnapshotWait))
+                new Promise<null>(resolve => setTimeout(() => resolve(null), eventSnapshotWait))
             ]);
             if (fresh) {
                 callback(undefined, fresh);
@@ -617,24 +679,24 @@ class StreamingDelegate {
 
         // Nothing to fall back on, the only path that can make HomeKit wait
         try {
-            let warming = this.refreshSnapshot();
+            const warming = this.refreshSnapshot();
             if (!warming) throw new Error('Waiting before retrying the camera');
 
-            let snapshot = await Promise.race([
+            const snapshot = await Promise.race([
                 warming,
-                new Promise((resolve, reject) => setTimeout(() => reject(new Error('Camera did not produce a frame in time')), snapshotRequestTimeout))
+                new Promise<never>((resolve, reject) => setTimeout(() => reject(new Error('Camera did not produce a frame in time')), snapshotRequestTimeout))
             ]);
             callback(undefined, snapshot);
         } catch (err) {
-            this.log.error(`Could not get snapshot for '${this.ss3Camera.name}':`, err.message);
-            callback(err);
+            this.log.error(`Could not get snapshot for '${this.ss3Camera.name}':`, (err as Error).message);
+            callback(err as Error);
         }
     }
 
     // Camera events link to their recording, its snapshot is fresher and quicker than joining the room
-    refreshSnapshotFromEvent(event) {
+    refreshSnapshotFromEvent(event: SSEventData): void {
         if (this.ss3Camera.getStreamProvider() !== 'livekit' || this.eventSnapshot) return;
-        let url = this.eventSnapshotUrl(event);
+        const url = this.eventSnapshotUrl(event);
         if (!url) return;
 
         this.eventSnapshot = this.fetchEventSnapshot(url)
@@ -645,25 +707,25 @@ class StreamingDelegate {
             .finally(() => { this.eventSnapshot = null; });
     }
 
-    eventSnapshotUrl(event) {
-        let video = event && event.video && event.video[this.ss3Camera.id];
-        let link = video && video._links && video._links['snapshot/jpg'];
+    eventSnapshotUrl(event: SSEventData): string | null {
+        const video = event && event.video && event.video[this.ss3Camera.id];
+        const link = video && video._links && video._links['snapshot/jpg'];
         if (!link || !link.href || !video.timestamp) return null;
         // The link points at the start of the preroll, the moment of the event is more useful
         return link.href.replace(/\/time\/\d+/, `/time/${video.timestamp}`).replace('{&width}', '&width=1280');
     }
 
     // Polls until the frame is uploaded, which happens while the clip is still PARTIAL
-    async fetchEventSnapshot(url) {
-        let start = Date.now();
+    async fetchEventSnapshot(url: string): Promise<Buffer> {
+        const start = Date.now();
         let attempts = 0;
         for (;;) {
             attempts++;
-            let res = await fetch(url, {
+            const res = await fetch(url, {
                 headers: { Authorization: `${this.ss3Camera.authManager.tokenType} ${this.ss3Camera.authManager.accessToken}` }
             });
             if (res.ok) {
-                let jpeg = Buffer.from(await res.arrayBuffer());
+                const jpeg = Buffer.from(await res.arrayBuffer());
                 this.cachedSnapshot = jpeg;
                 this.cachedSnapshotExpires = Date.now() + snapshotCacheTime;
                 if (this.ss3Camera.debug) this.log(`Cached event snapshot for '${this.ss3Camera.name}' (${Math.round(jpeg.length / 1000)}kB) after ${attempts} attempt(s), ${Date.now() - start}ms`);
@@ -677,7 +739,7 @@ class StreamingDelegate {
     }
 
     // Deduped + rate-limited. Returns the in flight warm, or null while backing off
-    refreshSnapshot() {
+    refreshSnapshot(): Promise<Buffer> | null {
         if (this.snapshotWarming) return this.snapshotWarming;
         if (Date.now() < this.snapshotRetryAfter) return null;
 
@@ -689,12 +751,12 @@ class StreamingDelegate {
     }
 
     // Briefly joins the room to grab a keyframe, used when nothing is streaming
-    async warmSnapshot() {
-        let source = new LiveKitSource(this.ss3Camera);
-        let keyframe = new KeyframeCollector();
+    async warmSnapshot(): Promise<Buffer> {
+        const source = new LiveKitSource(this.ss3Camera);
+        const keyframe = new KeyframeCollector();
 
-        let timeoutID;
-        let captured = new Promise((resolve, reject) => {
+        let timeoutID: ReturnType<typeof setTimeout> | undefined;
+        const captured = new Promise<Buffer | null>((resolve, reject) => {
             timeoutID = setTimeout(() => reject(new Error('Timed out waiting for a keyframe')), keyframeTimeout);
             source.onVideoRtp = rtp => {
                 keyframe.push(rtp.payload, rtp.header);
@@ -706,8 +768,8 @@ class StreamingDelegate {
 
         try {
             await source.connect();
-            let annexB = await captured;
-            let jpeg = await this.jpegFromKeyframe(annexB);
+            const annexB = await captured;
+            const jpeg = await this.jpegFromKeyframe(annexB);
 
             this.cachedSnapshot = jpeg;
             this.cachedSnapshotExpires = Date.now() + snapshotCacheTime;
@@ -721,11 +783,11 @@ class StreamingDelegate {
     }
 
     // Caches a snapshot from a stream already in flight, costs one decoded frame
-    cacheSnapshotFromStream(keyframe) {
+    cacheSnapshotFromStream(keyframe: KeyframeCollector): void {
         if (this.snapshotBusy || Date.now() < this.cachedSnapshotExpires) return;
 
         this.snapshotBusy = true;
-        let annexB = keyframe.annexB();
+        const annexB = keyframe.annexB();
         keyframe.reset();
 
         this.jpegFromKeyframe(annexB)
@@ -739,12 +801,12 @@ class StreamingDelegate {
             .finally(() => { this.snapshotBusy = false; });
     }
 
-    startLiveKitStream(request, sessionIdentifier, sessionInfo, callback) {
+    startLiveKitStream(request: StartStreamRequest, sessionIdentifier: string, sessionInfo: SessionInfo, callback: StreamRequestCallback): void {
         clearTimeout(sessionInfo.prepareTimeoutID);
 
         if (this.simplisafe.isBlocked && Date.now() < this.simplisafe.nextAttempt) {
-            sessionInfo.liveKitSource.close();
-            let err = new Error('Camera stream request blocked (rate limited)');
+            sessionInfo.liveKitSource!.close();
+            const err = new Error('Camera stream request blocked (rate limited)');
             this.log.error(err);
             callback(err);
             return;
@@ -753,20 +815,20 @@ class StreamingDelegate {
         try {
             this.setupLiveKitStream(request, sessionIdentifier, sessionInfo, callback);
         } catch (err) {
-            this.log.error(`Could not start LiveKit stream for '${this.ss3Camera.name}':`, err.message);
+            this.log.error(`Could not start LiveKit stream for '${this.ss3Camera.name}':`, (err as Error).message);
             this.stopLiveKitStream(sessionIdentifier);
-            sessionInfo.liveKitSource.close();
-            callback(err);
+            sessionInfo.liveKitSource!.close();
+            callback(err as Error);
         }
     }
 
-    setupLiveKitStream(request, sessionIdentifier, sessionInfo, callback) {
-        let source = sessionInfo.liveKitSource;
-        let socket = dgram.createSocket('udp4');
-        let videoSrtp = this.createSrtpSession(sessionInfo.video_srtp);
-        let keyframe = new KeyframeCollector();
+    setupLiveKitStream(request: StartStreamRequest, sessionIdentifier: string, sessionInfo: SessionInfo, callback: StreamRequestCallback): void {
+        const source = sessionInfo.liveKitSource!;
+        const socket = dgram.createSocket('udp4');
+        const videoSrtp = this.createSrtpSession(sessionInfo.video_srtp);
+        const keyframe = new KeyframeCollector();
 
-        let session = { source: source, socket: socket, stopped: false };
+        const session = { source: source, socket: socket, stopped: false };
         this.liveKitSessions[sessionIdentifier] = session;
 
         source.onVideoRtp = rtp => {
@@ -778,7 +840,7 @@ class StreamingDelegate {
         };
 
         // Deferred until LiveKit has connected
-        let startAudio = () => {
+        const startAudio = () => {
             if (!sessionInfo.audio_port || session.stopped) return;
 
             if (!request.audio || request.audio.codec !== 'OPUS') {
@@ -786,10 +848,10 @@ class StreamingDelegate {
                 return;
             }
 
-            let audioSrtp = this.createSrtpSession(sessionInfo.audio_srtp);
-            let repacketizer = new OpusRepacketizer();
+            const audioSrtp = this.createSrtpSession(sessionInfo.audio_srtp);
+            const repacketizer = new OpusRepacketizer();
             source.onAudioRtp = rtp => {
-                for (let packet of repacketizer.split(rtp)) {
+                for (const packet of repacketizer.split(rtp)) {
                     this.forwardRtp(packet, audioSrtp, socket, audioPayloadType, sessionInfo.audio_ssrc, sessionInfo.audio_port, sessionInfo.address);
                 }
             };
@@ -807,7 +869,7 @@ class StreamingDelegate {
         // Media starts once the pre-warmed join finishes, HomeKit is acked now so it does not time out
         callback();
 
-        sessionInfo.liveKitReady
+        sessionInfo.liveKitReady!
             .then(() => {
                 if (this.ss3Camera.debug) this.log(`Streaming '${this.ss3Camera.name}' from LiveKit without transcoding`);
                 startAudio();
@@ -821,12 +883,8 @@ class StreamingDelegate {
             });
     }
 
-
-
-
-
-    stopLiveKitStream(sessionIdentifier) {
-        let session = this.liveKitSessions[sessionIdentifier];
+    stopLiveKitStream(sessionIdentifier: string): void {
+        const session = this.liveKitSessions[sessionIdentifier];
         if (!session) return;
         session.stopped = true;
         delete this.liveKitSessions[sessionIdentifier];

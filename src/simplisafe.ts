@@ -61,6 +61,14 @@ export const EVENT_TYPES = {
 
 export interface Sensor {
     serial: string;
+    type?: number;
+    name?: string;
+    setting?: {
+        off?: number;
+        home?: number;
+        away?: number;
+        [key: string]: unknown;
+    };
     flags?: {
         offline?: boolean;
         lowBattery?: boolean;
@@ -80,11 +88,40 @@ export interface Sensor {
 
 export interface Camera {
     uuid: string;
+    serial?: string;
+    model: string;
+    status?: string;
+    cameraSettings: {
+        cameraName?: string;
+        pictureQuality: string;
+        shutterOff?: string;
+        shutterHome?: string;
+        shutterAway?: string;
+        admin: {
+            firmwareVersion: string;
+            fps: number;
+            bitRate: number;
+            webRTCProvider?: string;
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+    supportedFeatures?: {
+        privacyShutter?: boolean;
+        doorbell?: boolean;
+        wired?: boolean;
+        aspectRatio?: string;
+        [key: string]: unknown;
+    };
     [key: string]: unknown;
 }
 
 export interface AlarmSystem {
     serial: string;
+    alarmState: string;
+    isAlarming?: boolean;
+    powerOutage?: boolean;
+    connType?: string;
     cameras?: Camera[];
     [key: string]: unknown;
 }
@@ -103,6 +140,18 @@ export interface Subscription {
 
 export interface Lock {
     serial: string;
+    name?: string;
+    flags?: {
+        offline?: boolean;
+        lowBattery?: boolean;
+        [key: string]: unknown;
+    };
+    status: {
+        lockState: number;
+        lockJamState?: number;
+        lockDisabled?: number;
+        [key: string]: unknown;
+    };
     [key: string]: unknown;
 }
 
@@ -117,6 +166,17 @@ export interface SSEventData {
     eventType?: string;
     eventCid?: number;
     sensorSerial?: string;
+    sensorType?: number;
+    messageBody?: string;
+    internal?: {
+        mainCamera?: string;
+        [key: string]: unknown;
+    };
+    video?: Record<string, {
+        timestamp?: number;
+        _links?: Record<string, { href?: string }>;
+        [key: string]: unknown;
+    }>;
     [key: string]: unknown;
 }
 
@@ -127,7 +187,7 @@ interface SocketMessage {
 }
 
 type LogFn = (...args: unknown[]) => void;
-export type Logger = LogFn & { error: LogFn; warn: LogFn; debug: LogFn };
+export type Logger = LogFn & { error: LogFn; warn: LogFn; info: LogFn; debug: LogFn };
 
 interface Subscriber<T> {
     id: string;
