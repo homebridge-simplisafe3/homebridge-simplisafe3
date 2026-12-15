@@ -1,4 +1,7 @@
+import type { API, PlatformAccessory, PlatformConfig } from 'homebridge';
+import type { AxiosError } from 'axios';
 import SimpliSafe3, { SENSOR_TYPES, RateLimitError } from './simplisafe';
+import type { Logger } from './simplisafe';
 import SimpliSafe3AuthenticationManager from './lib/authManager';
 import Alarm from './accessories/alarm';
 import EntrySensor from './accessories/entrySensor';
@@ -11,15 +14,32 @@ import FreezeSensor from './accessories/freezeSensor';
 import DoorLock from './accessories/doorLock';
 import Camera from './accessories/camera';
 import UnreachableAccessory from './accessories/unreachableAccessory';
+import type SimpliSafe3Accessory from './accessories/ss3Accessory';
+import type { CameraOptions } from './accessories/camera';
 
 const PLUGIN_NAME = 'homebridge-simplisafe3';
 const PLATFORM_NAME = 'SimpliSafe 3';
 
-let UUIDGen;
+let UUIDGen: API['hap']['uuid'];
 
 class SS3Platform {
+    declare log: Logger;
+    declare name?: string;
+    declare enableCameras: boolean;
+    declare cameraOptions: CameraOptions | null;
+    declare debug: boolean;
+    declare persistAccessories: boolean;
+    declare excludedDevices: string[];
+    declare devices: SimpliSafe3Accessory[];
+    declare accessories: PlatformAccessory[];
+    declare api: API;
+    declare cachedAccessoryConfig: Promise<void>[];
+    declare unreachableAccessories: UnreachableAccessory[];
+    declare authManager: SimpliSafe3AuthenticationManager;
+    declare simplisafe: SimpliSafe3;
+    declare initialLoad: Promise<void>;
 
-    constructor(log, config, api) {
+    constructor(log: Logger, config: PlatformConfig, api: API) {
         this.log = log;
         this.name = config.name;
         this.enableCameras = config.cameras || false;
@@ -89,18 +109,18 @@ class SS3Platform {
         });
     }
 
-    configureAccessory(accessory) {
-        let config = new Promise((resolve, reject) => {
+    configureAccessory(accessory: PlatformAccessory): void {
+        const config = new Promise<void>((resolve, reject) => {
             this.initialLoad
                 .then(() => {
                     if (this.simplisafe.isBlocked) {
-                        let unreachableAccessory = new UnreachableAccessory(accessory, this.api);
+                        const unreachableAccessory = new UnreachableAccessory(accessory, this.api);
                         this.unreachableAccessories.push(unreachableAccessory);
 
                         return resolve();
                     }
 
-                    let device = this.devices.find(device => device.uuid === accessory.UUID);
+                    const device = this.devices.find(device => device.uuid === accessory.UUID);
 
                     if (device) {
                         if (this.debug) this.log(`Initializing device ${device.constructor.name} '${device.name ? device.name : device.uuid}' with cached accessory`);
@@ -138,10 +158,10 @@ class SS3Platform {
         this.cachedAccessoryConfig.push(config);
     }
 
-    removeAccessory(accessory) {
+    removeAccessory(accessory: PlatformAccessory): void {
         if (accessory) {
             if (!this.persistAccessories && !this.simplisafe.isBlocked) {
-                if (this.debug) this.log('Removing accessory', accessory.name ?? accessory.UUID);
+                if (this.debug) this.log('Removing accessory', (accessory as { name?: string }).name ?? accessory.UUID);
                 this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
             }
             if (this.accessories.indexOf(accessory) > -1) {
@@ -150,34 +170,34 @@ class SS3Platform {
         }
     }
 
-    createNewPlatformAccessories() {
-        for (let device of this.devices) {
-            let existingAccessory = this.accessories.find(acc => acc.UUID == device.uuid);
+    createNewPlatformAccessories(): void {
+        for (const device of this.devices) {
+            const existingAccessory = this.accessories.find(acc => acc.UUID == device.uuid);
             if (!existingAccessory) {
                 if (this.debug) this.log(`Initializing SS device '${device.name}' with new accessory.`);
-                let accessory = device.createAccessory(); // from SimpliSafe3Accessory
+                const accessory = device.createAccessory(); // from SimpliSafe3Accessory
                 try {
                     this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
                     this.accessories.push(accessory);
                 } catch (err) {
-                    this.log.error('An error occurred while adding accessory:', err.toJSON ? err.toJSON() : err);
+                    this.log.error('An error occurred while adding accessory:', (err as AxiosError).toJSON ? (err as AxiosError).toJSON() : err);
                 }
             }
         }
     }
 
-    async discoverSimpliSafeDevices() {
+    async discoverSimpliSafeDevices(): Promise<void> {
         if (this.debug) this.log('Discovering devices from SimpliSafe');
         try {
-            let subscription = await this.simplisafe.getSubscription();
-            if (subscription.location.system.serial == null) throw new Error('System serial not found.');
-            let uuid = UUIDGen.generate(subscription.location.system.serial);
-            let alarm = this.accessories.find(acc => acc.UUID === uuid);
+            const subscription = await this.simplisafe.getSubscription();
+            if (subscription.location.system!.serial == null) throw new Error('System serial not found.');
+            const uuid = UUIDGen.generate(subscription.location.system!.serial);
+            const alarm = this.accessories.find(acc => acc.UUID === uuid);
 
             if (!alarm) {
                 const alarmAccessory = new Alarm(
                     'SimpliSafe 3',
-                    subscription.location.system.serial,
+                    subscription.location.system!.serial,
                     this.log,
                     this.debug,
                     this.simplisafe,
@@ -187,8 +207,8 @@ class SS3Platform {
                 this.devices.push(alarmAccessory);
             }
 
-            let sensors = await this.simplisafe.getSensors();
-            for (let sensor of sensors) {
+            const sensors = await this.simplisafe.getSensors();
+            for (const sensor of sensors) {
                 if (sensor.type == SENSOR_TYPES.KEYPAD ||
                     sensor.type == SENSOR_TYPES.KEYCHAIN ||
                     sensor.type == SENSOR_TYPES.PANIC_BUTTON ||
@@ -203,8 +223,8 @@ class SS3Platform {
                     continue;
                 }
 
-                let uuid = UUIDGen.generate(sensor.serial);
-                let accessory = this.accessories.find(acc => acc.UUID === uuid);
+                const uuid = UUIDGen.generate(sensor.serial);
+                const accessory = this.accessories.find(acc => acc.UUID === uuid);
                 let sensorName = sensor.name;
                 if (this.debug) {
                     this.log(`Discovered sensor '${sensor.name}' from SimpliSafe:`, JSON.stringify(sensor));
@@ -302,7 +322,7 @@ class SS3Platform {
                 } else if (sensor.type == SENSOR_TYPES.MOTION_SENSOR || sensor.type == SENSOR_TYPES.MOTION_SENSOR_2) {
                     sensorName = sensorName || `Motion Sensor ${sensor.serial}`;
                     // Check if secret alerts are enabled
-                    if (sensor.setting.off == 0 || sensor.setting.home == 0 || sensor.setting.away == 0) {
+                    if (sensor.setting!.off == 0 || sensor.setting!.home == 0 || sensor.setting!.away == 0) {
                         this.log.warn(`Motion Sensor '${sensorName}' requires secret alerts to be enabled in SimpliSafe before you can add it to Homebridge.`);
                         continue;
                     }
@@ -324,16 +344,16 @@ class SS3Platform {
                 }
             }
 
-            let locks = await this.simplisafe.getLocks();
-            for (let lock of locks) {
-                let lockName = lock.name || `Smart Lock ${lock.serial}`;
-                let uuid = UUIDGen.generate(lock.serial);
+            const locks = await this.simplisafe.getLocks();
+            for (const lock of locks) {
+                const lockName = lock.name || `Smart Lock ${lock.serial}`;
+                const uuid = UUIDGen.generate(lock.serial);
 
                 if (this.debug) {
                     this.log(`Discovered door lock '${lockName}' from SimpliSafe:`, JSON.stringify(lock));
                 }
 
-                let accessory = this.accessories.find(acc => acc.UUID === uuid);
+                const accessory = this.accessories.find(acc => acc.UUID === uuid);
                 if (!accessory) {
                     const lockAccessory = new DoorLock(
                         lockName,
@@ -350,11 +370,11 @@ class SS3Platform {
             }
 
             if (this.enableCameras) {
-                let cameras = await this.simplisafe.getCameras();
+                const cameras = await this.simplisafe.getCameras();
 
-                for (let camera of cameras) {
-                    let cameraName = camera.cameraSettings.cameraName || `Camera ${camera.uuid}`;
-                    let uuid = UUIDGen.generate(camera.uuid);
+                for (const camera of cameras) {
+                    const cameraName = camera.cameraSettings.cameraName || `Camera ${camera.uuid}`;
+                    const uuid = UUIDGen.generate(camera.uuid);
 
                     if (this.debug) {
                         this.log(`Discovered camera '${cameraName}' from SimpliSafe:`, JSON.stringify(camera));
@@ -365,7 +385,7 @@ class SS3Platform {
                         continue;
                     }
 
-                    let cameraAccessory = this.accessories.find(acc => acc.UUID === uuid);
+                    const cameraAccessory = this.accessories.find(acc => acc.UUID === uuid);
                     if (!cameraAccessory) {
                         const cameraAccessory = new Camera(
                             cameraName,
@@ -386,30 +406,30 @@ class SS3Platform {
             }
         } catch (err) {
             if (err instanceof RateLimitError) {
-                this.log.error('Accessory refresh failed due to rate limiting or connectivity:', err.toJSON ? err.toJSON() : err);
+                this.log.error('Accessory refresh failed due to rate limiting or connectivity:', (err as AxiosError).toJSON ? (err as AxiosError).toJSON() : err);
                 this.log.info('Note: this error can also occur if you are not signed up for a SimpliSafe monitoring plan.');
             } else {
-                this.log.error('An error occurred while refreshing accessories:', err.toJSON ? err.toJSON() : err);
+                this.log.error('An error occurred while refreshing accessories:', (err as AxiosError).toJSON ? (err as AxiosError).toJSON() : err);
             }
             throw err;
         }
 
     }
 
-    updateAccessoriesReachability() {
+    updateAccessoriesReachability(): void {
         if (this.debug) this.log('Updating reacahability');
-        for (let accessory of this.accessories) {
-            accessory.updateReachability();
+        for (const accessory of this.accessories) {
+            (accessory as unknown as UnreachableAccessory).updateReachability();
         }
     }
 
-    async retryBlockedAccessories() {
+    async retryBlockedAccessories(): Promise<void> {
         try {
             await this.authManager.refreshCredentials();
             if (this.debug) this.log('Recovered from 403 rate limit!');
             await this.discoverSimpliSafeDevices();
             this.cachedAccessoryConfig = [];
-            for (let accessory of this.unreachableAccessories) {
+            for (const accessory of this.unreachableAccessories) {
                 accessory.clearAccessory();
                 this.configureAccessory(accessory.accessory);
             }
@@ -422,16 +442,17 @@ class SS3Platform {
                     await this.retryBlockedAccessories();
                 }, this.simplisafe.nextAttempt - Date.now());
             } else {
-                this.log.error('An error occurred while refreshing credentials again:', err.toJSON ? err.toJSON() : err);
+                this.log.error('An error occurred while refreshing credentials again:', (err as AxiosError).toJSON ? (err as AxiosError).toJSON() : err);
             }
         }
     }
 
 }
 
-const homebridge = homebridge => {
+const homebridge = (homebridge: API): void => {
     UUIDGen = homebridge.hap.uuid;
 
+    // @ts-expect-error the dynamic flag is not in homebridge's types
     homebridge.registerPlatform(PLUGIN_NAME, PLATFORM_NAME, SS3Platform, true);
 };
 

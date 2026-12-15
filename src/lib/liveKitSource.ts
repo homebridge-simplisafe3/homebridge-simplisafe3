@@ -8,11 +8,33 @@ import {
     SignalTarget
 } from '@livekit/protocol';
 
+import type { JoinResponse } from '@livekit/protocol';
+import type { RtpPacket } from 'werift';
+import type SS3Camera from '../accessories/camera';
+import type SimpliSafe3 from '../simplisafe';
+import type { Logger } from '../simplisafe';
+
+type SendSignal = (message: ConstructorParameters<typeof SignalRequest>[0]) => void;
+
 const trackTimeout = 30000; // ms, how long to wait for the camera's video track
 
 // LiveKit subscriber. werift gives the encoded RTP so H.264 can be passed to HomeKit untouched
 class LiveKitSource {
-    constructor(ss3Camera) {
+    declare ss3Camera: SS3Camera;
+    declare simplisafe: SimpliSafe3;
+    declare log: Logger;
+    declare debug: boolean;
+    declare onVideoRtp: ((rtp: RtpPacket) => void) | null;
+    declare onAudioRtp: ((rtp: RtpPacket) => void) | null;
+    declare onSessionEnded: ((reason: string) => void) | null;
+    declare ws: WebSocket | null;
+    declare pc: RTCPeerConnection | null;
+    declare pingIntervalID: ReturnType<typeof setInterval> | null;
+    declare closed: boolean;
+    declare streaming: boolean;
+    declare private _onFirstVideo?: (() => void) | null;
+
+    constructor(ss3Camera: SS3Camera) {
         this.ss3Camera = ss3Camera;
         this.simplisafe = ss3Camera.simplisafe;
         this.log = ss3Camera.log;
@@ -30,7 +52,7 @@ class LiveKitSource {
     }
 
     // Fires only when a running session dies on us, not on a deliberate close
-    _sessionEnded(reason) {
+    private _sessionEnded(reason: string): void {
         if (this.closed || !this.streaming) return;
         const notify = this.onSessionEnded;
         this.close();
@@ -38,11 +60,11 @@ class LiveKitSource {
     }
 
     // Resolves once the first video RTP packet arrives i.e. media is flowing
-    async connect() {
+    async connect(): Promise<void> {
         try {
             await this.simplisafe.wakeCameras();
         } catch (err) {
-            if (this.debug) this.log(`LiveKit: wake request failed, continuing: ${err.message}`);
+            if (this.debug) this.log(`LiveKit: wake request failed, continuing: ${(err as Error).message}`);
         }
 
         const liveView = await this.simplisafe.getCameraLiveView(this.ss3Camera.id);
@@ -53,7 +75,7 @@ class LiveKitSource {
 
         // LiveKit renegotiates repeatedly as tracks appear
         // Serialize offers so werift doesnt throw
-        let offerChain = Promise.resolve();
+        let offerChain: Promise<void> = Promise.resolve();
 
         return new Promise((resolve, reject) => {
             let settled = false;
@@ -67,31 +89,31 @@ class LiveKitSource {
                 }
             }, trackTimeout);
 
-            const settle = (err) => {
+            const settle = (err?: Error) => {
                 if (settled) return;
                 settled = true;
                 clearTimeout(timeoutID);
                 if (err) reject(err); else resolve();
             };
 
-            const send = (message) => {
+            const send: SendSignal = (message) => {
                 try {
-                    this.ws.send(new SignalRequest(message).toBinary());
+                    this.ws!.send(new SignalRequest(message).toBinary());
                 } catch (err) {
-                    if (this.debug) this.log.error('LiveKit: failed to send signal:', err.message);
+                    if (this.debug) this.log.error('LiveKit: failed to send signal:', (err as Error).message);
                 }
             };
 
-            this.ws.on('error', err => { settle(err); this._sessionEnded(err.message); });
-            this.ws.on('close', () => {
+            this.ws!.on('error', err => { settle(err); this._sessionEnded(err.message); });
+            this.ws!.on('close', () => {
                 settle(new Error('LiveKit signalling closed before video started'));
                 this._sessionEnded('signalling closed');
             });
 
-            this.ws.on('message', async data => {
+            this.ws!.on('message', async data => {
                 let response;
                 try {
-                    response = SignalResponse.fromBinary(new Uint8Array(data));
+                    response = SignalResponse.fromBinary(new Uint8Array(data as Buffer));
                 } catch (err) {
                     return;
                 }
@@ -107,10 +129,10 @@ class LiveKitSource {
                     const sdp = message.value.sdp;
                     offerChain = offerChain
                         .then(async () => {
-                            await this.pc.setRemoteDescription({ type: 'offer', sdp: sdp });
-                            const answer = await this.pc.createAnswer();
-                            await this.pc.setLocalDescription(answer);
-                            send({ message: { case: 'answer', value: new SessionDescription({ type: 'answer', sdp: this.pc.localDescription.sdp }) } });
+                            await this.pc!.setRemoteDescription({ type: 'offer', sdp: sdp });
+                            const answer = await this.pc!.createAnswer();
+                            await this.pc!.setLocalDescription(answer);
+                            send({ message: { case: 'answer', value: new SessionDescription({ type: 'answer', sdp: this.pc!.localDescription!.sdp }) } });
                         })
                         .catch(err => {
                             if (this.debug) this.log.error('LiveKit: negotiation failed:', err.message);
@@ -120,9 +142,9 @@ class LiveKitSource {
 
                 case 'trickle':
                     try {
-                        await this.pc.addIceCandidate(JSON.parse(message.value.candidateInit));
+                        await this.pc!.addIceCandidate(JSON.parse(message.value.candidateInit));
                     } catch (err) {
-                        if (this.debug) this.log.error('LiveKit: bad ICE candidate:', err.message);
+                        if (this.debug) this.log.error('LiveKit: bad ICE candidate:', (err as Error).message);
                     }
                     break;
 
@@ -139,7 +161,7 @@ class LiveKitSource {
         });
     }
 
-    _handleJoin(join, send) {
+    private _handleJoin(join: JoinResponse, send: SendSignal): void {
         if (this.debug) this.log(`LiveKit: joined room ${join.room && join.room.name}`);
 
         this.pc = new RTCPeerConnection({
@@ -202,11 +224,11 @@ class LiveKitSource {
         }
     }
 
-    close() {
+    close(): void {
         if (this.closed) return;
         this.closed = true;
 
-        clearInterval(this.pingIntervalID);
+        clearInterval(this.pingIntervalID!);
         this.streaming = false;
         this.onVideoRtp = null;
         this.onAudioRtp = null;
